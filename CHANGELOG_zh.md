@@ -4,6 +4,12 @@
 
 **[English](CHANGELOG.md)**
 
+## v0.8.2
+
+收官第五轮独立安全/正确性专项审查（依据本轮复核结论，暂无需再安排下一轮同等规模审查）。`Mux` 的 `sendError`/`sendHandshake`/`sendPing` 现在具备与 `sendPong`/`sendWindowUpdate` 相同的 `ctrlCh` 有限等待：此前若对端慢读导致 `sendLoop` 长期占满控制帧队列，`recvLoop` 可能永久阻塞在 `sendError`（accept 队列打满时同步调用）里，拖垮该连接上所有其他 stream。三者现在都会超时并计入 `Mux.CtrlFrameDrops()`。同时修正了一处过期的文档描述：架构文档此前把跨节点路由解析优先级写成 hostname → path 前缀 → subdomain，实际（且正确）的顺序一直是 hostname → subdomain → path 前缀，与本地路由表一致。
+
+本轮复核未发现新的 HIGH 或遗留未处理的 MEDIUM 问题，完整报告见 `docs/personal/review-v0.10.md`。
+
 ## v0.8.1
 
 安全修复：自定义 hostname 路由现在会直接拒绝落在服务器自身基础域名内的值（等于该域名，或形如 `"<label>.<域名>"`）。`Router.Route` 的匹配顺序是自定义 hostname 表优先于 subdomain 表，此前任何已连接的客户端都可以注册一个类似 `victim.<你的域名>` 或 `admin.<你的域名>` 的 hostname，从而劫持别的租户的子域名流量——甚至是保留字子域名——完全绕过子域名归属校验和 `--reserved-subdomains` 保护。这是对 v0.8.0 的一次独立后续复核（`docs/personal/review-v0.9.md`）中发现的问题，也是该轮复核中唯一的 HIGH 级问题。

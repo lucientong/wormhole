@@ -1115,6 +1115,54 @@ func TestMux_SendWindowUpdate_TimesOutOnFullCtrlCh(t *testing.T) {
 	assert.Equal(t, uint64(1), mux.CtrlFrameDrops(), "the silent drop must be observable via CtrlFrameDrops (R80-04)")
 }
 
+// TestMux_SendError_TimesOutOnFullCtrlCh, TestMux_SendHandshake_TimesOutOnFullCtrlCh
+// and TestMux_SendPing_TimesOutOnFullCtrlCh are the regression tests for
+// R90-01: sendError/sendHandshake/sendPing must have the same bounded-wait
+// behavior as sendPong/sendWindowUpdate when ctrlCh stays full, instead of
+// blocking their caller (recvLoop for sendError, OpenStream for
+// sendHandshake, keepAliveLoop for sendPing) indefinitely.
+func TestMux_SendError_TimesOutOnFullCtrlCh(t *testing.T) {
+	mux := newBareTestMux()
+	for range cap(mux.ctrlCh) {
+		mux.ctrlCh <- NewPingFrame(1)
+	}
+	require.Len(t, mux.ctrlCh, cap(mux.ctrlCh))
+
+	start := time.Now()
+	err := mux.sendError(1, 503, "accept queue full")
+	assert.NoError(t, err)
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "sendError must not block recvLoop indefinitely when ctrlCh is full")
+	assert.Equal(t, uint64(1), mux.CtrlFrameDrops(), "the silent drop must be observable via CtrlFrameDrops (R90-01)")
+}
+
+func TestMux_SendHandshake_TimesOutOnFullCtrlCh(t *testing.T) {
+	mux := newBareTestMux()
+	for range cap(mux.ctrlCh) {
+		mux.ctrlCh <- NewPingFrame(1)
+	}
+	require.Len(t, mux.ctrlCh, cap(mux.ctrlCh))
+
+	start := time.Now()
+	err := mux.sendHandshake(1)
+	assert.Error(t, err, "OpenStream callers must see an explicit failure rather than hang forever")
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "sendHandshake must not block indefinitely when ctrlCh is full")
+	assert.Equal(t, uint64(1), mux.CtrlFrameDrops(), "the timeout must be observable via CtrlFrameDrops (R90-01)")
+}
+
+func TestMux_SendPing_TimesOutOnFullCtrlCh(t *testing.T) {
+	mux := newBareTestMux()
+	for range cap(mux.ctrlCh) {
+		mux.ctrlCh <- NewPingFrame(1)
+	}
+	require.Len(t, mux.ctrlCh, cap(mux.ctrlCh))
+
+	start := time.Now()
+	err := mux.sendPing()
+	assert.Error(t, err, "keepAliveLoop must see an explicit failure rather than hang forever")
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "sendPing must not block indefinitely when ctrlCh is full")
+	assert.Equal(t, uint64(1), mux.CtrlFrameDrops(), "the timeout must be observable via CtrlFrameDrops (R90-01)")
+}
+
 func TestMux_SendPing_NotBlockedByFullSendCh(t *testing.T) {
 	mux := newBareTestMux()
 	for range cap(mux.sendCh) {

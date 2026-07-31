@@ -4,6 +4,12 @@ All notable changes to Wormhole are documented here. See [README.md](README.md) 
 
 **[中文版](CHANGELOG_zh.md)**
 
+## v0.8.2
+
+Closes out the fifth (and, per the accompanying review, final for now) round of independent security/correctness auditing. `Mux.sendError`/`sendHandshake`/`sendPing` now get the same bounded `ctrlCh` wait that `sendPong`/`sendWindowUpdate` already had: previously, if a peer's slow reads backed up `sendLoop` long enough to fill the control-frame queue, `recvLoop` could block indefinitely inside `sendError` (called synchronously when the accept backlog is full), starving every other stream on that connection. All three now time out and count toward `Mux.CtrlFrameDrops()` like their siblings. Also fixed a stale doc comment: the architecture docs described cross-node route resolution priority as hostname → path-prefix → subdomain; the actual (and correct) order has always been hostname → subdomain → path-prefix, matching the local router.
+
+No new HIGH or unresolved MEDIUM findings came out of this review round — see `docs/personal/review-v0.10.md` for the full report.
+
 ## v0.8.1
 
 Security fix: custom hostname routes are now rejected outright when they fall inside the server's own base domain (equal to it, or `"<label>.<domain>"`). `Router.Route` matches the custom-hostname table before the subdomain table, so previously any connected client could register a hostname like `victim.<yourdomain>` or `admin.<yourdomain>` and hijack another tenant's subdomain traffic — or a reserved name — completely bypassing subdomain ownership checks and `--reserved-subdomains` protection. This was found in an independent follow-up review of v0.8.0 (`docs/personal/review-v0.9.md`) and is the only HIGH-severity issue from that review.

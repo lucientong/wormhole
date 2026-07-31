@@ -1280,7 +1280,7 @@ ProxyService.ServeHTTP(r)
   │                            放行时始终剥除该头（外部流量本就没有此头）
   ├── router.Route(host, path) → 本地是否存在 ClientSession？
   │     └── 是 → forwardHTTP / handleWebSocket（正常路径）
-  └── 否 → registry.ResolveRemote(host, path)   [hostname → 最长匹配 path → subdomain]
+  └── 否 → registry.ResolveRemote(host, path)   [hostname → subdomain → 最长匹配 path]
               └── 找到远端 RouteEntry？
                     ├── registry.IsLocalNode？→ 走向 404（陈旧条目）
                     └── 否 → proxyToNode(route.NodeAddr, w, r)

@@ -1302,7 +1302,7 @@ ProxyService.ServeHTTP(r)
   │                            always strip the header on accept (external traffic has none)
   ├── router.Route(host, path) → local ClientSession?
   │     └── Yes → forwardHTTP / handleWebSocket (normal path)
-  └── No → registry.ResolveRemote(host, path)   [hostname → longest path-prefix → subdomain]
+  └── No → registry.ResolveRemote(host, path)   [hostname → subdomain → longest path-prefix]
               └── found remote RouteEntry?
                     ├── registry.IsLocalNode? → continue to 404 (stale entry)
                     └── No  → proxyToNode(route.NodeAddr, w, r)

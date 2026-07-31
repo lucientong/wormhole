@@ -672,7 +672,10 @@ func (m *Mux) sendClose(streamID uint32) error { //nolint:unparam // error retur
 	}
 }
 
-// sendHandshake sends a handshake frame.
+// sendHandshake sends a handshake frame. Bounded by controlFrameEnqueueTimeout
+// like sendPong/sendWindowUpdate (see their doc comments) — OpenStream
+// callers should see a clear timeout error rather than hang forever behind
+// a chronically full ctrlCh.
 func (m *Mux) sendHandshake(streamID uint32) error {
 	if m.IsClosed() {
 		return ErrMuxClosed
@@ -684,10 +687,15 @@ func (m *Mux) sendHandshake(streamID uint32) error {
 		return nil
 	case <-m.closeCh:
 		return m.getCloseErr()
+	case <-time.After(controlFrameEnqueueTimeout):
+		atomic.AddUint64(&m.ctrlFrameDrops, 1)
+		return fmt.Errorf("mux: timed out enqueuing handshake frame")
 	}
 }
 
-// sendPing sends a ping frame.
+// sendPing sends a ping frame. Bounded like sendHandshake — keepAliveLoop
+// should treat a chronically full ctrlCh as a failed ping (and eventually
+// reconnect) rather than blocking its own tick loop indefinitely.
 func (m *Mux) sendPing() error {
 	m.pingLock.Lock()
 	m.pingID++
@@ -701,6 +709,9 @@ func (m *Mux) sendPing() error {
 		return nil
 	case <-m.closeCh:
 		return m.getCloseErr()
+	case <-time.After(controlFrameEnqueueTimeout):
+		atomic.AddUint64(&m.ctrlFrameDrops, 1)
+		return fmt.Errorf("mux: timed out enqueuing ping frame")
 	}
 }
 
@@ -726,7 +737,14 @@ func (m *Mux) sendPong(pingID uint32) error {
 	}
 }
 
-// sendError sends an error frame.
+// sendError sends an error frame. Like sendPong, this can be called
+// synchronously from recvLoop's handleFrame (see handleHandshake's
+// accept-queue-full rejection), so it's bounded by
+// controlFrameEnqueueTimeout rather than a bare blocking send — otherwise
+// a chronically full ctrlCh (e.g. a slow-reading peer backing up sendLoop's
+// writeFrame) would stop recvLoop from draining the socket at all,
+// starving every other stream on this connection, not just the one this
+// error is about.
 func (m *Mux) sendError(streamID uint32, code uint32, message string) error {
 	if m.IsClosed() {
 		return nil
@@ -737,6 +755,9 @@ func (m *Mux) sendError(streamID uint32, code uint32, message string) error {
 	case m.ctrlCh <- frame:
 		return nil
 	case <-m.closeCh:
+		return nil
+	case <-time.After(controlFrameEnqueueTimeout):
+		atomic.AddUint64(&m.ctrlFrameDrops, 1)
 		return nil
 	}
 }
