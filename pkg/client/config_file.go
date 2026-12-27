@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -110,23 +112,37 @@ func LoadFileConfig(path string) (*FileConfig, error) {
 
 // validate checks the config for required fields.
 func (fc *FileConfig) validate() error {
+	if fc.CtrlPort < 0 || fc.CtrlPort > 65535 {
+		return fmt.Errorf("ctrl_port must be in 0–65535, got %d", fc.CtrlPort)
+	}
 	if len(fc.Tunnels) == 0 {
 		return fmt.Errorf("config file must define at least one tunnel under 'tunnels'")
 	}
+	seenSubdomains := make(map[string]string, len(fc.Tunnels))
 	for name, t := range fc.Tunnels {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("tunnel name must not be empty")
+		}
 		if t.LocalPort <= 0 || t.LocalPort > 65535 {
 			return fmt.Errorf("tunnel %q: local_port must be in 1–65535, got %d", name, t.LocalPort)
 		}
 		if err := ValidateProtocolString(t.Protocol); err != nil {
 			return fmt.Errorf("tunnel %q: %w", name, err)
 		}
+		if t.Subdomain != "" {
+			key := strings.ToLower(t.Subdomain)
+			if prev, dup := seenSubdomains[key]; dup {
+				return fmt.Errorf("tunnel %q: duplicate subdomain %q (already used by %q)", name, t.Subdomain, prev)
+			}
+			seenSubdomains[key] = name
+		}
 	}
 	return nil
 }
 
 // ToClientConfig converts a FileConfig into a client.Config.
-// The first tunnel (alphabetically) becomes the primary tunnel; remaining
-// tunnels are placed in Config.Tunnels.
+// All tunnels are placed in Config.Tunnels (sorted alphabetically by name)
+// and Config.LocalPort is cleared to avoid double registration.
 func (fc *FileConfig) ToClientConfig(base Config) Config {
 	cfg := base
 
@@ -148,14 +164,23 @@ func (fc *FileConfig) ToClientConfig(base Config) Config {
 	if fc.P2P != nil {
 		cfg.P2PEnabled = *fc.P2P
 	}
-	cfg.CtrlPort = fc.CtrlPort
+	if fc.CtrlPort != 0 {
+		cfg.CtrlPort = fc.CtrlPort
+	}
 	if fc.CtrlHost != "" {
 		cfg.CtrlHost = fc.CtrlHost
 	}
 
-	// Convert each FileTunnelDef to a TunnelDef.
-	defs := make([]TunnelDef, 0, len(fc.Tunnels))
-	for name, t := range fc.Tunnels {
+	// Convert each FileTunnelDef to a TunnelDef in deterministic alphabetical order.
+	names := make([]string, 0, len(fc.Tunnels))
+	for name := range fc.Tunnels {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	defs := make([]TunnelDef, 0, len(names))
+	for _, name := range names {
+		t := fc.Tunnels[name]
 		localHost := t.LocalHost
 		if localHost == "" {
 			localHost = defaultLocalHost

@@ -11,33 +11,55 @@ import (
 // It provides no cross-node coordination; all state is local to the process.
 // This is the default backend for single-node deployments.
 type MemoryStateStore struct {
-	mu     sync.RWMutex
-	routes map[string]RouteEntry // routeID (see RouteEntry.Key()) → route
-	nodes  map[string]NodeInfo   // nodeID  → node
+	mu          sync.RWMutex
+	routes      map[string]RouteEntry // routeID (see RouteEntry.Key()) → route
+	bySubdomain map[string]string     // lowercase subdomain → routeID
+	byHostname  map[string]string     // lowercase hostname → routeID
+	byPath      map[string]string     // normalized path prefix → routeID
+	nodes       map[string]NodeInfo   // nodeID  → node
 }
 
 // NewMemoryStateStore creates a new in-memory state store.
 func NewMemoryStateStore() *MemoryStateStore {
 	return &MemoryStateStore{
-		routes: make(map[string]RouteEntry),
-		nodes:  make(map[string]NodeInfo),
+		routes:      make(map[string]RouteEntry),
+		bySubdomain: make(map[string]string),
+		byHostname:  make(map[string]string),
+		byPath:      make(map[string]string),
+		nodes:       make(map[string]NodeInfo),
 	}
 }
 
-// conflictsWith reports whether existing (a different route entry) claims
-// the same routing key as entry (any of Subdomain/Hostname/PathPrefix,
-// compared case-insensitively / prefix-normalized to match Router's
-// semantics).
-func conflictsWith(entry, existing RouteEntry) bool {
-	switch {
-	case entry.Subdomain != "":
-		return strings.EqualFold(existing.Subdomain, entry.Subdomain)
-	case entry.Hostname != "":
-		return strings.EqualFold(existing.Hostname, entry.Hostname)
-	case entry.PathPrefix != "":
-		return normalizePath(existing.PathPrefix) == normalizePath(entry.PathPrefix)
-	default:
-		return false
+func (m *MemoryStateStore) addIndexLocked(key string, entry RouteEntry) {
+	if entry.Subdomain != "" {
+		m.bySubdomain[strings.ToLower(entry.Subdomain)] = key
+	}
+	if entry.Hostname != "" {
+		m.byHostname[strings.ToLower(entry.Hostname)] = key
+	}
+	if entry.PathPrefix != "" {
+		m.byPath[normalizePath(entry.PathPrefix)] = key
+	}
+}
+
+func (m *MemoryStateStore) removeIndexLocked(key string, entry RouteEntry) {
+	if entry.Subdomain != "" {
+		sub := strings.ToLower(entry.Subdomain)
+		if m.bySubdomain[sub] == key {
+			delete(m.bySubdomain, sub)
+		}
+	}
+	if entry.Hostname != "" {
+		host := strings.ToLower(entry.Hostname)
+		if m.byHostname[host] == key {
+			delete(m.byHostname, host)
+		}
+	}
+	if entry.PathPrefix != "" {
+		p := normalizePath(entry.PathPrefix)
+		if m.byPath[p] == key {
+			delete(m.byPath, p)
+		}
 	}
 }
 
@@ -47,17 +69,30 @@ func (m *MemoryStateStore) RegisterRoute(entry RouteEntry) error {
 
 	key := entry.Key()
 
-	// Reject when the routing key is already owned by a
-	// different route entry instead of silently overwriting it
-	// (last-writer-wins).
-	for routeID, existing := range m.routes {
-		if routeID != key && conflictsWith(entry, existing) {
+	// Reject in O(1) when the routing key is already owned by a
+	// different route entry instead of silently overwriting it.
+	if entry.Subdomain != "" {
+		if existingID, ok := m.bySubdomain[strings.ToLower(entry.Subdomain)]; ok && existingID != key {
+			return fmt.Errorf("%w: %s", ErrSubdomainConflict, routeDescription(entry))
+		}
+	}
+	if entry.Hostname != "" {
+		if existingID, ok := m.byHostname[strings.ToLower(entry.Hostname)]; ok && existingID != key {
+			return fmt.Errorf("%w: %s", ErrSubdomainConflict, routeDescription(entry))
+		}
+	}
+	if entry.PathPrefix != "" {
+		if existingID, ok := m.byPath[normalizePath(entry.PathPrefix)]; ok && existingID != key {
 			return fmt.Errorf("%w: %s", ErrSubdomainConflict, routeDescription(entry))
 		}
 	}
 
+	if old, exists := m.routes[key]; exists {
+		m.removeIndexLocked(key, old)
+	}
 	entry.RegisteredAt = time.Now()
 	m.routes[key] = entry
+	m.addIndexLocked(key, entry)
 	return nil
 }
 
@@ -81,6 +116,7 @@ func (m *MemoryStateStore) UnregisterRoute(clientID string) error {
 	defer m.mu.Unlock()
 	for routeID, entry := range m.routes {
 		if entry.ClientID == clientID {
+			m.removeIndexLocked(routeID, entry)
 			delete(m.routes, routeID)
 		}
 	}
@@ -90,32 +126,39 @@ func (m *MemoryStateStore) UnregisterRoute(clientID string) error {
 func (m *MemoryStateStore) UnregisterRouteEntry(routeID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.routes, routeID)
+	if entry, exists := m.routes[routeID]; exists {
+		m.removeIndexLocked(routeID, entry)
+		delete(m.routes, routeID)
+	}
 	return nil
 }
 
 func (m *MemoryStateStore) LookupBySubdomain(subdomain string) (*RouteEntry, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, entry := range m.routes {
-		if entry.Subdomain != "" && strings.EqualFold(entry.Subdomain, subdomain) {
-			e := entry
-			return &e, nil
-		}
+	routeID, ok := m.bySubdomain[strings.ToLower(subdomain)]
+	if !ok {
+		return nil, nil //nolint:nilnil // nil means "not found", which is not an error
 	}
-	return nil, nil //nolint:nilnil // nil means "not found", which is not an error
+	e, exists := m.routes[routeID]
+	if !exists {
+		return nil, nil //nolint:nilnil // nil means "not found", which is not an error
+	}
+	return &e, nil
 }
 
 func (m *MemoryStateStore) LookupByHostname(hostname string) (*RouteEntry, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, entry := range m.routes {
-		if entry.Hostname != "" && strings.EqualFold(entry.Hostname, hostname) {
-			e := entry
-			return &e, nil
-		}
+	routeID, ok := m.byHostname[strings.ToLower(hostname)]
+	if !ok {
+		return nil, nil //nolint:nilnil // nil means "not found", which is not an error
 	}
-	return nil, nil //nolint:nilnil // nil means "not found", which is not an error
+	e, exists := m.routes[routeID]
+	if !exists {
+		return nil, nil //nolint:nilnil // nil means "not found", which is not an error
+	}
+	return &e, nil
 }
 
 func (m *MemoryStateStore) LookupByPathPrefix(path string) (*RouteEntry, error) {
@@ -123,20 +166,22 @@ func (m *MemoryStateStore) LookupByPathPrefix(path string) (*RouteEntry, error) 
 	defer m.mu.RUnlock()
 
 	reqPath := normalizePath(path)
-	var best *RouteEntry
+	var bestID string
 	bestLen := 0
-	for _, entry := range m.routes {
-		if entry.PathPrefix == "" {
-			continue
-		}
-		prefix := normalizePath(entry.PathPrefix)
+	for prefix, routeID := range m.byPath {
 		if strings.HasPrefix(reqPath, prefix) && len(prefix) > bestLen {
-			e := entry
-			best = &e
+			bestID = routeID
 			bestLen = len(prefix)
 		}
 	}
-	return best, nil
+	if bestID == "" {
+		return nil, nil //nolint:nilnil // nil means "not found", which is not an error
+	}
+	e, exists := m.routes[bestID]
+	if !exists {
+		return nil, nil //nolint:nilnil // nil means "not found", which is not an error
+	}
+	return &e, nil
 }
 
 func (m *MemoryStateStore) ListRoutes() ([]RouteEntry, error) {
@@ -188,6 +233,7 @@ func (m *MemoryStateStore) EvictDeadNodes(olderThan time.Duration) error {
 		// immediately rather than lingering until some unrelated TTL).
 		for routeID, route := range m.routes {
 			if route.NodeID == id {
+				m.removeIndexLocked(routeID, route)
 				delete(m.routes, routeID)
 			}
 		}

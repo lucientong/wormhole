@@ -752,6 +752,7 @@ func TestServer_AuthenticateClient_ReturnsRealCapabilities(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Contains(t, resp.Capabilities, "p2p")
 	assert.Contains(t, resp.Capabilities, "multi-tunnel")
+	assert.Contains(t, resp.Capabilities, proto.HTTPStreamReuse)
 }
 
 // TestServer_CheckClientVersion covers the version-gating logic

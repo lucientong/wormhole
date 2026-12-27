@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -628,15 +629,16 @@ func generateRequestID() string {
 	return hex.EncodeToString(b)
 }
 
-// parseP2PEndpoint parses a string address into a p2p.Endpoint.
+// parseP2PEndpoint parses a string address into a p2p.Endpoint with strict
+// port range validation (1-65535).
 func parseP2PEndpoint(addr string) (p2p.Endpoint, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return p2p.Endpoint{}, fmt.Errorf("invalid address: %w", err)
 	}
-	port := 0
-	if _, scanErr := fmt.Sscanf(portStr, "%d", &port); scanErr != nil {
-		return p2p.Endpoint{}, fmt.Errorf("invalid port: %w", scanErr)
+	port, convErr := strconv.Atoi(portStr)
+	if convErr != nil || port < 1 || port > 65535 {
+		return p2p.Endpoint{}, fmt.Errorf("invalid port: %q (must be 1-65535)", portStr)
 	}
 	return p2p.Endpoint{IP: host, Port: port}, nil
 }

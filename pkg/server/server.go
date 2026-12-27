@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,13 +43,12 @@ type Server struct {
 	httpListener   net.Listener
 	adminListener  net.Listener
 
-	// httpServer/adminServer are held so Shutdown can call their
-	// Shutdown(ctx) instead of just closing the underlying listener:
-	// closing the listener alone stops new connections but
-	// hard-cuts in-flight requests, since http.Server.Serve returns
-	// immediately on a closed listener without draining anything.
-	httpServer  *http.Server
-	adminServer *http.Server
+	// httpServer/adminServer/challengeServer are held so Shutdown can call their
+	// Shutdown(ctx) instead of just closing the underlying listener or
+	// deadlocking on closeWg.Wait().
+	httpServer      *http.Server
+	adminServer     *http.Server
+	challengeServer *http.Server
 
 	tlsManager *TLSManager
 	adminAPI   *AdminAPI
@@ -120,6 +121,7 @@ type ClientSession struct {
 	LastSeen  time.Time
 	BytesIn   uint64
 	BytesOut  uint64
+	Requests  uint64
 
 	// Authentication info.
 	TeamName string
@@ -151,7 +153,77 @@ type ClientSession struct {
 	// which only tracks data-plane traffic.
 	activeControlStreams int32
 
+	// httpPool caches persistent HTTP/1.1 keep-alive streams per tunnelID
+	// (value type: chan *pooledHTTPStream, bounded by maxPooledHTTPStreams).
+	httpReuse      bool
+	httpPool       sync.Map
+	httpPoolClosed atomic.Bool
+
 	mu sync.Mutex
+}
+
+func (c *ClientSession) getOrCreateHTTPPool(tunnelID string) chan *pooledHTTPStream {
+	if v, ok := c.httpPool.Load(tunnelID); ok {
+		return v.(chan *pooledHTTPStream)
+	}
+	ch := make(chan *pooledHTTPStream, maxPooledHTTPStreams)
+	actual, _ := c.httpPool.LoadOrStore(tunnelID, ch)
+	return actual.(chan *pooledHTTPStream)
+}
+
+func (c *ClientSession) popHTTPStream(tunnelID string) *pooledHTTPStream {
+	v, ok := c.httpPool.Load(tunnelID)
+	if !ok {
+		return nil
+	}
+	ch := v.(chan *pooledHTTPStream)
+	for {
+		select {
+		case ps := <-ch:
+			if ps.stream.IsClosed() || time.Since(ps.idleSince) >= pooledStreamMaxIdle {
+				closePooledHTTPStream(ps)
+				continue
+			}
+			return ps
+		default:
+			return nil
+		}
+	}
+}
+
+func (c *ClientSession) putHTTPStream(tunnelID string, ps *pooledHTTPStream) bool {
+	if c.httpPoolClosed.Load() || ps.stream.IsClosed() {
+		return false
+	}
+	ch := c.getOrCreateHTTPPool(tunnelID)
+	select {
+	case ch <- ps:
+		if c.httpPoolClosed.Load() {
+			c.drainHTTPPoolChannel(ch)
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *ClientSession) drainHTTPPoolChannel(ch chan *pooledHTTPStream) {
+	for {
+		select {
+		case ps := <-ch:
+			closePooledHTTPStream(ps)
+		default:
+			return
+		}
+	}
+}
+
+func (c *ClientSession) drainHTTPPool() {
+	c.httpPoolClosed.Store(true)
+	c.httpPool.Range(func(_, v any) bool {
+		c.drainHTTPPoolChannel(v.(chan *pooledHTTPStream))
+		return true
+	})
 }
 
 // remoteAddr returns the client's remote network address for audit
@@ -242,17 +314,16 @@ func NewServer(config Config) *Server {
 
 	// Initialize authentication.
 	if config.RequireAuth {
-		// Initialize storage backend.
-		store := initAuthStore(config)
-
 		switch {
 		case config.AuthSecret != "":
+			store := initAuthStore(config)
 			a, err := auth.New(auth.Config{
 				Secret:        []byte(config.AuthSecret),
 				AllowedTokens: config.AuthTokens,
 				Store:         store,
 			})
 			if err != nil {
+				_ = store.Close()
 				log.Fatal().Err(err).Msg("Failed to initialize authentication")
 			}
 			s.authenticator = a
@@ -260,8 +331,25 @@ func NewServer(config Config) *Server {
 		case len(config.AuthTokens) > 0:
 			s.authenticator = auth.NewSimple(config.AuthTokens)
 			log.Info().Int("tokens", len(config.AuthTokens)).Msg("Authentication enabled (simple token mode)")
+		case config.OIDCIssuer != "":
+			store := initAuthStore(config)
+			ephemeralSecret := make([]byte, 32)
+			if _, err := rand.Read(ephemeralSecret); err != nil {
+				_ = store.Close()
+				log.Fatal().Err(err).Msg("Failed to generate ephemeral auth secret for OIDC-only mode")
+			}
+			a, err := auth.New(auth.Config{
+				Secret: ephemeralSecret,
+				Store:  store,
+			})
+			if err != nil {
+				_ = store.Close()
+				log.Fatal().Err(err).Msg("Failed to initialize OIDC authentication")
+			}
+			s.authenticator = a
+			log.Info().Msg("Authentication enabled (OIDC-only mode)")
 		default:
-			log.Warn().Msg("RequireAuth is true but no tokens or secret configured — all connections will be rejected")
+			log.Warn().Msg("RequireAuth is true but no tokens, secret, or OIDC issuer configured — all connections will be rejected")
 		}
 
 		// Initialize rate limiter for auth failures.
@@ -417,11 +505,15 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// Start ACME HTTP-01 challenge server if AutoTLS is enabled. This is
 	// needed whenever *either* the HTTP or the tunnel listener sources its
-	// certificate from AutoTLS (TunnelTLSEnabled can enable AutoTLS purely
-	// to serve the tunnel control channel, with TLSEnabled/HTTP TLS left off) — Let's
-	// Encrypt's HTTP-01 challenge has to be answered regardless of which
-	// listener ultimately presents the resulting certificate.
+	// certificate from AutoTLS. Store challengeServer on Server so Shutdown
+	// can stop it cleanly before closeWg.Wait().
 	if s.config.AutoTLS && (s.config.TLSEnabled || s.config.TunnelTLSEnabled) {
+		s.challengeServer = &http.Server{
+			Addr:         ":80",
+			Handler:      s.tlsManager.HTTPChallengeHandler(),
+			ReadTimeout:  5 * time.Second,
+			WriteTimeout: 5 * time.Second,
+		}
 		s.closeWg.Add(1)
 		go s.serveACMEChallenge()
 	}
@@ -534,6 +626,14 @@ func (s *Server) drainHTTPServers() {
 			}
 		})
 	}
+	if s.challengeServer != nil {
+		httpShutdownWg.Go(func() {
+			if err := s.challengeServer.Shutdown(shutdownCtx); err != nil {
+				log.Warn().Err(err).Msg("ACME challenge server did not shut down gracefully within ShutdownTimeout; forcing close")
+				_ = s.challengeServer.Close()
+			}
+		})
+	}
 	httpShutdownWg.Wait()
 }
 
@@ -615,7 +715,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	sessionID := generateID()
 
 	// Perform authentication handshake (if required).
-	teamName, role, subdomain, authOK := s.handleClientAuth(mux, sessionID, clientIP, remoteAddr)
+	teamName, role, subdomain, httpReuse, authOK := s.handleClientAuth(mux, sessionID, clientIP, remoteAddr)
 	if !authOK {
 		_ = mux.Close()
 		return
@@ -636,6 +736,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	// Create client session.
 	client := &ClientSession{
 		ID:        sessionID,
+		httpReuse: httpReuse,
 		Subdomain: subdomain,
 		Mux:       mux,
 		TeamName:  teamName,
@@ -707,10 +808,18 @@ func (s *Server) registerClientRoute(client *ClientSession, clientIP string) boo
 }
 
 // handleClientAuth performs the authentication handshake for a new client.
-// Returns (teamName, role, subdomain, ok). If ok is false, the caller should close the mux.
-func (s *Server) handleClientAuth(mux *tunnel.Mux, sessionID, clientIP, remoteAddr string) (string, auth.Role, string, bool) {
-	if !s.config.RequireAuth || s.authenticator == nil {
-		return "", "", "", true
+// Returns (teamName, role, subdomain, httpReuse, ok). If ok is false, the caller should close the mux.
+func (s *Server) handleClientAuth(mux *tunnel.Mux, sessionID, clientIP, remoteAddr string) (string, auth.Role, string, bool, bool) {
+	if !s.config.RequireAuth {
+		return "", "", "", false, true
+	}
+	if s.authenticator == nil {
+		// Fail closed: never allow unauthenticated access when RequireAuth is enabled.
+		log.Error().Str("remote", remoteAddr).Msg("Authentication required but authenticator is not initialized — rejecting connection")
+		if s.auditLogger != nil {
+			s.auditLogger.LogAuthFailure(clientIP, "authenticator not initialized")
+		}
+		return "", "", "", false, false
 	}
 
 	claims, subdomain, authErr := s.authenticateClient(mux, sessionID)
@@ -739,7 +848,7 @@ func (s *Server) handleClientAuth(mux *tunnel.Mux, sessionID, clientIP, remoteAd
 			s.auditLogger.LogAuthFailure(clientIP, authErr.Error())
 		}
 
-		return "", "", "", false
+		return "", "", "", false, false
 	}
 
 	// Auth successful — clear any failure history.
@@ -758,13 +867,18 @@ func (s *Server) handleClientAuth(mux *tunnel.Mux, sessionID, clientIP, remoteAd
 		Str("remote", remoteAddr).
 		Msg("Client authenticated")
 
-	return claims.TeamName, claims.Role, subdomain, true
+	return claims.TeamName, claims.Role, subdomain, claims.httpReuse, true
+}
+
+type authenticatedPeer struct {
+	*auth.Claims
+	httpReuse bool
 }
 
 // authenticateClient performs the authentication handshake with a client.
 // It waits for an AuthRequest on the first stream and responds with AuthResponse.
 // The sessionID parameter is the pre-generated ID to include in the response.
-func (s *Server) authenticateClient(mux *tunnel.Mux, sessionID string) (*auth.Claims, string, error) {
+func (s *Server) authenticateClient(mux *tunnel.Mux, sessionID string) (*authenticatedPeer, string, error) {
 	// Accept the auth stream with a timeout, bounded on the short side by
 	// AuthTimeout and on the long side by server shutdown: a
 	// client mid-handshake when the server shuts down no longer holds up
@@ -867,7 +981,7 @@ func (s *Server) authenticateClient(mux *tunnel.Mux, sessionID string) (*auth.Cl
 		Str("subdomain", subdomain).
 		Msg("Authentication successful")
 
-	return claims, subdomain, nil
+	return &authenticatedPeer{Claims: claims, httpReuse: slices.Contains(authReq.Capabilities, proto.HTTPStreamReuse)}, subdomain, nil
 }
 
 // sendAuthFailure encodes and best-effort writes a failure AuthResponse
@@ -905,7 +1019,7 @@ func (s *Server) checkClientVersion(clientVersion string) string {
 // assuming a fixed feature set. "p2p" and "multi-tunnel" relay/routing are
 // unconditional server-side; cluster/audit reflect this node's config.
 func (s *Server) capabilities() []string {
-	caps := []string{"p2p", "multi-tunnel"}
+	caps := []string{"p2p", "multi-tunnel", proto.HTTPStreamReuse}
 	if s.registry.stateStore != nil {
 		caps = append(caps, "cluster")
 	}
@@ -952,21 +1066,60 @@ func (s *Server) handleClientStreams(client *ClientSession) {
 	}
 }
 
+const (
+	controlReadTimeout    = 30 * time.Second
+	maxControlMessageRead = 64 * 1024
+)
+
+// readControlMessageCompat reads either a length-prefixed control message
+// (4-byte big-endian header, first byte 0x00 for sizes <= 64KB-4) or a raw
+// protobuf/JSON control message (for backwards compatibility with tests).
+func readControlMessageCompat(ctx context.Context, stream *tunnel.Stream) (*proto.ControlMessage, error) {
+	buf := make([]byte, maxControlMessageRead)
+	n, err := stream.ReadContext(ctx, buf)
+	if err != nil {
+		return nil, err
+	}
+	if n > 0 && buf[0] == 0 {
+		for n < 4 {
+			rn, rErr := stream.ReadContext(ctx, buf[n:4])
+			n += rn
+			if rErr != nil {
+				return nil, rErr
+			}
+		}
+		length := binary.BigEndian.Uint32(buf[:4])
+		if length == 0 || length > maxControlMessageRead-4 {
+			return nil, fmt.Errorf("invalid control message length: %d", length)
+		}
+		total := 4 + int(length)
+		for n < total {
+			rn, rErr := stream.ReadContext(ctx, buf[n:total])
+			n += rn
+			if rErr != nil {
+				return nil, rErr
+			}
+		}
+		return proto.DecodeControlMessage(buf[4:total])
+	}
+	return proto.DecodeControlMessage(buf[:n])
+}
+
 // handleClientStream handles a single stream from a client.
 func (s *Server) handleClientStream(client *ClientSession, stream *tunnel.Stream) {
 	defer stream.Close()
 
-	// Read control message.
-	buf := make([]byte, 4096)
-	n, err := stream.Read(buf)
-	if err != nil {
-		log.Error().Err(err).Str("client", client.ID).Msg("Read control message failed")
+	ctx, cancel := context.WithTimeout(s.serverCtx(), controlReadTimeout)
+	defer cancel()
+
+	if deadlineErr := stream.SetReadDeadline(time.Now().Add(controlReadTimeout)); deadlineErr != nil {
+		log.Error().Err(deadlineErr).Str("client", client.ID).Msg("Set control stream read deadline failed")
 		return
 	}
 
-	msg, err := proto.DecodeControlMessage(buf[:n])
+	msg, err := readControlMessageCompat(ctx, stream)
 	if err != nil {
-		log.Error().Err(err).Str("client", client.ID).Msg("Decode control message failed")
+		log.Error().Err(err).Str("client", client.ID).Msg("Read/decode control message failed")
 		return
 	}
 
@@ -1019,6 +1172,19 @@ func (s *Server) rejectInsufficientPermission(client *ClientSession, action stri
 	}
 }
 
+// writeRegisterError encodes and writes a failure RegisterResponse to stream.
+func writeRegisterError(stream *tunnel.Stream, reason string) {
+	resp := proto.NewRegisterResponse(false, reason, "", "", 0)
+	data, err := resp.Encode()
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to encode register response")
+		return
+	}
+	if _, err := stream.Write(data); err != nil {
+		log.Error().Err(err).Msg("Failed to write register response")
+	}
+}
+
 // handleRegister handles a tunnel registration request.
 //
 //nolint:gocyclo // registration coordinates TLS, TCP, routing and audit in one flow
@@ -1028,10 +1194,7 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 	// re-checked here, not just once at the PermissionConnect stage of the handshake.
 	if !s.requireWritePermission(client) {
 		s.rejectInsufficientPermission(client, "register tunnel")
-		resp := proto.NewRegisterResponse(false, "insufficient permissions: role lacks write access", "", "", 0)
-		if data, err := resp.Encode(); err == nil {
-			_, _ = stream.Write(data)
-		}
+		writeRegisterError(stream, "insufficient permissions: role lacks write access")
 		return
 	}
 
@@ -1046,15 +1209,7 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 				Int("max_tunnels", s.config.MaxTunnelsPerClient).
 				Int("current", tunnelCount).
 				Msg("Tunnel registration rejected: per-client limit reached")
-			resp := proto.NewRegisterResponse(false, "per-client tunnel limit reached", "", "", 0)
-			data, err := resp.Encode()
-			if err != nil {
-				log.Error().Err(err).Msg("Failed to encode register response")
-				return
-			}
-			if _, err := stream.Write(data); err != nil {
-				log.Error().Err(err).Msg("Failed to write register response")
-			}
+			writeRegisterError(stream, "per-client tunnel limit reached")
 			return
 		}
 	}
@@ -1071,33 +1226,21 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 		subdomain = client.Subdomain
 	case !isValidSubdomainLabel(subdomain):
 		log.Warn().Str("client", client.ID).Msg("Tunnel registration rejected: invalid subdomain")
-		resp := proto.NewRegisterResponse(false, "invalid subdomain", "", "", 0)
-		if data, encErr := resp.Encode(); encErr == nil {
-			_, _ = stream.Write(data)
-		}
+		writeRegisterError(stream, "invalid subdomain")
 		return
 	case s.isReservedSubdomain(subdomain, client.Role):
 		log.Warn().Str("client", client.ID).Str("subdomain", subdomain).Msg("Tunnel registration rejected: reserved subdomain")
-		resp := proto.NewRegisterResponse(false, "subdomain is reserved", "", "", 0)
-		if data, encErr := resp.Encode(); encErr == nil {
-			_, _ = stream.Write(data)
-		}
+		writeRegisterError(stream, "subdomain is reserved")
 		return
 	}
 	if req.Hostname != "" && !isValidHostname(req.Hostname, s.config.Domain) {
 		log.Warn().Str("client", client.ID).Str("hostname", req.Hostname).Msg("Tunnel registration rejected: invalid hostname")
-		resp := proto.NewRegisterResponse(false, "invalid hostname", "", "", 0)
-		if data, encErr := resp.Encode(); encErr == nil {
-			_, _ = stream.Write(data)
-		}
+		writeRegisterError(stream, "invalid hostname")
 		return
 	}
 	if req.PathPrefix != "" && !isValidPathPrefix(req.PathPrefix) {
 		log.Warn().Str("client", client.ID).Str("path_prefix", req.PathPrefix).Msg("Tunnel registration rejected: invalid path prefix")
-		resp := proto.NewRegisterResponse(false, "invalid path prefix", "", "", 0)
-		if data, encErr := resp.Encode(); encErr == nil {
-			_, _ = stream.Write(data)
-		}
+		writeRegisterError(stream, "invalid path prefix")
 		return
 	}
 
@@ -1115,41 +1258,25 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 	// Register this tunnel's routing keys — subdomain (if it differs from
 	// the connection's default, which is already routed at auth time),
 	// custom hostname, and path prefix — in both the local Router and, if
-	// clustered, the shared state store, so cluster peers can find
-	// hostname/path routes too and cross-node hostname/path requests
-	// don't silently 404. A conflict on any
-	// of them, local or cluster-wide, rejects the whole registration.
+	// clustered, the shared state store.
 	extraSubdomain := ""
 	if subdomain != "" && subdomain != client.Subdomain {
 		extraSubdomain = subdomain
 	}
 	if failMsg := s.registry.RegisterTunnel(client, tunnelID, extraSubdomain, req.Hostname, req.PathPrefix); failMsg != "" {
 		log.Warn().Str("client", client.ID).Str("tunnel_id", tunnelID).Msg("Tunnel registration rejected: " + failMsg)
-		resp := proto.NewRegisterResponse(false, failMsg, "", "", 0)
-		if data, encErr := resp.Encode(); encErr == nil {
-			_, _ = stream.Write(data)
-		}
+		writeRegisterError(stream, failMsg)
 		return
 	}
 
-	// Allocate TCP port for TCP tunnels. Unlike HTTP tunnels (which can
-	// share the existing HTTP listener via routing), a TCP tunnel is
-	// useless without its own dedicated port — registering it as
-	// "successful" with TCPPort 0 would silently advertise a tunnel that
-	// can never receive traffic. Reject the registration instead
-	// so the client can surface the failure and retry.
+	// Allocate TCP port for TCP tunnels.
 	var tcpPort uint32
 	if req.Protocol == proto.ProtocolTCP {
 		port, ln, allocErr := s.registry.AllocatePort(s.serverCtx())
 		if allocErr != nil {
 			log.Error().Err(allocErr).Msg("Failed to allocate TCP port")
 			s.registry.UnregisterTunnel(client, tunnelID, extraSubdomain, req.Hostname, req.PathPrefix)
-			resp := proto.NewRegisterResponse(false, fmt.Sprintf("failed to allocate TCP port: %v", allocErr), "", "", 0)
-			data, encErr := resp.Encode()
-			if encErr != nil {
-				return
-			}
-			_, _ = stream.Write(data)
+			writeRegisterError(stream, fmt.Sprintf("failed to allocate TCP port: %v", allocErr))
 			return
 		}
 		tcpPort = uint32(port) // #nosec G115 -- port from allocator is always in valid range (1024-65535)
@@ -1225,11 +1352,12 @@ func (s *Server) handlePing(client *ClientSession, stream *tunnel.Stream, req *p
 func (s *Server) handleStats(client *ClientSession, stream *tunnel.Stream, _ *proto.StatsRequest) {
 	client.mu.Lock()
 	tunnelCount := uint32(len(client.Tunnels)) // #nosec G115 -- len() is always non-negative and small.
-	bytesIn := client.BytesIn
-	bytesOut := client.BytesOut
 	createdAt := client.CreatedAt
 	client.mu.Unlock()
 
+	bytesIn := atomic.LoadUint64(&client.BytesIn)
+	bytesOut := atomic.LoadUint64(&client.BytesOut)
+	requestsHandled := atomic.LoadUint64(&client.Requests)
 	uptimeSeconds := uint64(time.Since(createdAt).Seconds())
 
 	resp := proto.NewStatsResponse(
@@ -1237,7 +1365,7 @@ func (s *Server) handleStats(client *ClientSession, stream *tunnel.Stream, _ *pr
 		0, // ActiveConnections — not tracked per-client yet.
 		bytesOut,
 		bytesIn,
-		0, // RequestsHandled — not tracked per-client yet.
+		requestsHandled,
 		uptimeSeconds,
 	)
 	data, err := resp.Encode()
@@ -1367,18 +1495,12 @@ func (s *Server) serveAdmin() {
 	}
 }
 
-// serveACMEChallenge serves ACME HTTP-01 challenges on port 80.
+// serveACMEChallenge serves ACME HTTP-01 challenges on the already-constructed
+// s.challengeServer so Shutdown can close it cleanly without deadlocking.
 func (s *Server) serveACMEChallenge() {
 	defer s.closeWg.Done()
 
-	challengeServer := &http.Server{
-		Addr:         ":80",
-		Handler:      s.tlsManager.HTTPChallengeHandler(),
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 5 * time.Second,
-	}
-
-	if err := challengeServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := s.challengeServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error().Err(err).Msg("ACME challenge server error")
 	}
 }
@@ -1450,18 +1572,28 @@ func (s *Server) runAuditRetention() {
 	}
 }
 
-// removeClient removes a client from the server: TunnelRegistry.RemoveClient
-// handles route/directory/TCP-port cleanup, and this wrapper adds the
-// Server-level cross-cutting bits (stats, metrics, closing the mux) that
-// the registry itself doesn't need to know about.
+// removeClient removes a client from the server: drains its pooled HTTP
+// streams, delegates route/directory/TCP-port cleanup to TunnelRegistry,
+// snapshots and clears client.Tunnels under lock, updates client/tunnel
+// stats and metrics, and closes the mux.
 func (s *Server) removeClient(client *ClientSession) {
+	client.drainHTTPPool()
 	s.registry.RemoveClient(client)
 
+	client.mu.Lock()
+	tunnels := make([]*TunnelInfo, len(client.Tunnels))
+	copy(tunnels, client.Tunnels)
+	client.Tunnels = nil
+	client.mu.Unlock()
+
 	atomic.AddUint64(&s.stats.ActiveClients, ^uint64(0)) // Decrement.
+	if len(tunnels) > 0 {
+		atomic.AddUint64(&s.stats.ActiveTunnels, ^uint64(len(tunnels)-1))
+	}
 	if s.metrics != nil {
 		s.metrics.ActiveClients.Dec()
-		// Record tunnel durations for all tunnels being removed.
-		for _, t := range client.Tunnels {
+		for _, t := range tunnels {
+			s.metrics.ActiveTunnels.Dec()
 			s.metrics.TunnelDurationSeconds.Observe(time.Since(t.CreatedAt).Seconds())
 		}
 	}
@@ -1491,14 +1623,12 @@ func (s *Server) isClosed() bool {
 
 func generateID() string {
 	b := make([]byte, 8)
-	rand.Read(b)
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
 func generateSubdomain() string {
-	b := make([]byte, 8)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	return generateID()
 }
 
 // maxSubdomainGenerationAttempts bounds the retry loop in

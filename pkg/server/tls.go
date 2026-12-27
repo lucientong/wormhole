@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/acme/autocert"
@@ -60,14 +62,24 @@ func (m *TLSManager) autoTLSConfig() (*tls.Config, error) {
 			return nil, fmt.Errorf("create cert cache dir: %w", err)
 		}
 
+		domainLower := strings.ToLower(strings.TrimSuffix(m.config.Domain, "."))
+		subdomainSuffix := "." + domainLower
+		hostPolicy := func(_ context.Context, host string) error {
+			h := strings.ToLower(strings.TrimSuffix(host, "."))
+			if h == domainLower {
+				return nil
+			}
+			if sub := extractSubdomainWithSuffix(h, subdomainSuffix); sub != "" && isValidSubdomainLabel(sub) {
+				return nil
+			}
+			return fmt.Errorf("acme/autocert: host %q not allowed for domain %q", host, domainLower)
+		}
+
 		m.manager = &autocert.Manager{
-			Prompt: autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(
-				m.config.Domain,
-				"*."+m.config.Domain,
-			),
-			Cache: autocert.DirCache(cacheDir),
-			Email: m.config.AutoTLSEmail,
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: hostPolicy,
+			Cache:      autocert.DirCache(cacheDir),
+			Email:      m.config.AutoTLSEmail,
 		}
 
 		log.Info().
@@ -96,6 +108,7 @@ func (m *TLSManager) manualTLSConfig() (*tls.Config, error) {
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2", "http/1.1"},
 	}
 
 	log.Info().

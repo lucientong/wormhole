@@ -138,12 +138,45 @@ tunnels:
 
 	fc, err := LoadFileConfig(f)
 	require.NoError(t, err)
-	cfg := fc.ToClientConfig(DefaultConfig())
+	base := DefaultConfig()
+	base.CtrlPort = 7015
+	cfg := fc.ToClientConfig(base)
 
+	assert.Equal(t, 7015, cfg.CtrlPort, "CtrlPort=0 in file must not overwrite base.CtrlPort")
 	require.Len(t, cfg.Tunnels, 1)
 	def := cfg.Tunnels[0]
 	assert.Equal(t, defaultLocalHost, def.LocalHost)
 	assert.Equal(t, protocolHTTP, def.Protocol)
+}
+
+func TestLoadFileConfig_DuplicateSubdomain(t *testing.T) {
+	yaml := `
+tunnels:
+  web:
+    local_port: 8080
+    subdomain: same
+  api:
+    local_port: 3000
+    subdomain: SAME
+`
+	f := writeTempConfig(t, yaml)
+	defer os.Remove(f)
+	_, err := LoadFileConfig(f)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate subdomain")
+}
+
+func TestLoadFileConfig_EmptyTunnelName(t *testing.T) {
+	yaml := `
+tunnels:
+  "":
+    local_port: 8080
+`
+	f := writeTempConfig(t, yaml)
+	defer os.Remove(f)
+	_, err := LoadFileConfig(f)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "name must not be empty")
 }
 
 // writeTempConfig writes content to a temp file and returns the path.

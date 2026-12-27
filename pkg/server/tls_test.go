@@ -128,6 +128,7 @@ func TestTLSManager_TLSConfig_Manual_ValidFiles(t *testing.T) {
 	require.NotNil(t, tlsConfig)
 
 	assert.Equal(t, uint16(tls.VersionTLS12), tlsConfig.MinVersion)
+	assert.Equal(t, []string{"h2", "http/1.1"}, tlsConfig.NextProtos)
 	assert.Len(t, tlsConfig.Certificates, 1)
 }
 
@@ -316,4 +317,30 @@ func TestTLSManager_WrapListener_NoTLS(t *testing.T) {
 
 	// Should return the same listener (no TLS wrapping).
 	assert.Equal(t, ln, wrapped)
+}
+
+func TestTLSManager_AutoTLS_HostPolicy(t *testing.T) {
+	config := DefaultConfig()
+	config.TLSEnabled = true
+	config.AutoTLS = true
+	config.Domain = "tunnel.example.com"
+
+	m := NewTLSManager(config)
+	// Point cache dir under temp dir via HOME override so test leaves no artifacts.
+	t.Setenv("HOME", t.TempDir())
+
+	tlsCfg, err := m.TLSConfig()
+	require.NoError(t, err)
+	require.NotNil(t, tlsCfg)
+	require.NotNil(t, m.manager)
+	require.NotNil(t, m.manager.HostPolicy)
+
+	assert.NoError(t, m.manager.HostPolicy(t.Context(), "tunnel.example.com"))
+	assert.NoError(t, m.manager.HostPolicy(t.Context(), "TUNNEL.EXAMPLE.COM"))
+	assert.NoError(t, m.manager.HostPolicy(t.Context(), "myapp.tunnel.example.com"))
+	assert.Error(t, m.manager.HostPolicy(t.Context(), "a.b.tunnel.example.com"))
+	assert.Error(t, m.manager.HostPolicy(t.Context(), ".tunnel.example.com"))
+	assert.Error(t, m.manager.HostPolicy(t.Context(), "-bad.tunnel.example.com"))
+	assert.Error(t, m.manager.HostPolicy(t.Context(), "evil.com"))
+	assert.Error(t, m.manager.HostPolicy(t.Context(), "tunnel.example.com.evil.com"))
 }

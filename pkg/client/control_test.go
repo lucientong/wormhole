@@ -142,6 +142,29 @@ func TestHandleCtrlCreateTunnel_DuplicateName(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code)
 }
 
+func TestHandleCtrlCreateTunnel_InvalidPort(t *testing.T) {
+	c := NewClient(DefaultConfig())
+
+	for _, port := range []int{0, -1, 70000} {
+		body, _ := json.Marshal(createTunnelRequest{Name: "web", LocalPort: port})
+		req := httptest.NewRequest(http.MethodPost, "/tunnels", bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		c.handleCtrlTunnels(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	}
+}
+
+func TestHandleCtrlCreateTunnel_NotConnectedReturns503(t *testing.T) {
+	c := NewClient(DefaultConfig())
+
+	body, _ := json.Marshal(createTunnelRequest{Name: "web", LocalPort: 3000})
+	req := httptest.NewRequest(http.MethodPost, "/tunnels", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	c.handleCtrlTunnels(w, req)
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
 func TestHandleCtrlDeleteTunnel_NotFound(t *testing.T) {
 	c := NewClient(DefaultConfig())
 

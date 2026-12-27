@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -105,8 +106,8 @@ func TestTCPPortAllocator_ExhaustedPorts(t *testing.T) {
 	assert.Contains(t, err.Error(), "no available ports")
 
 	// Clean up.
-	for _, close := range listeners {
-		close()
+	for _, closeListener := range listeners {
+		closeListener()
 	}
 }
 
@@ -973,4 +974,178 @@ func BenchmarkCopyWithPooledBuffer(b *testing.B) {
 		var dst bytes.Buffer
 		_, _ = copyWithPooledBuffer(opaqueWriter{&dst}, newBenchCopySrc())
 	}
+}
+
+func TestHTTPHandler_StreamKeepalive_ReuseAndRetry(t *testing.T) {
+	srv := newTestServer()
+	router := NewRouter("test.example.com")
+	handler := newProxyService(router, srv.registry, srv.config, srv.metrics, &srv.stats, srv.serverCtx)
+
+	clientConn, serverConn := net.Pipe()
+	muxCfg := tunnel.DefaultMuxConfig()
+	muxCfg.KeepAliveInterval = 0
+	serverMux, err := tunnel.Server(serverConn, muxCfg)
+	require.NoError(t, err)
+	defer serverMux.Close()
+	clientMux, err := tunnel.Client(clientConn, muxCfg)
+	require.NoError(t, err)
+	defer clientMux.Close()
+
+	session := &ClientSession{
+		ID:        "keepalive-session",
+		httpReuse: true,
+		Subdomain: "ka",
+		Mux:       serverMux,
+		Tunnels:   []*TunnelInfo{{ID: "t-1", Subdomain: "ka"}},
+		CreatedAt: time.Now(),
+		LastSeen:  time.Now(),
+	}
+	require.NoError(t, router.RegisterSubdomain("ka", session))
+
+	var acceptedStreams int
+	var mu sync.Mutex
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Stream 1: serve two sequential HTTP requests over ONE stream.
+		stream, accErr := clientMux.AcceptStream()
+		if accErr != nil {
+			return
+		}
+		mu.Lock()
+		acceptedStreams++
+		mu.Unlock()
+		br := bufio.NewReader(stream)
+		_, _ = proto.ReadControlMessage(br)
+		for i := 0; i < 2; i++ {
+			req, rErr := http.ReadRequest(br)
+			if rErr != nil {
+				return
+			}
+			_ = req.Body.Close()
+			body := fmt.Sprintf("reply-%d", i+1)
+			resp := &http.Response{
+				StatusCode:    http.StatusOK,
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Header:        http.Header{headerStreamKeepalive: {"1"}},
+				Body:          io.NopCloser(strings.NewReader(body)),
+				ContentLength: int64(len(body)),
+			}
+			_ = resp.Write(stream)
+		}
+		// Close stream 1 so the 3rd request triggers transparent retry on stream 2.
+		_ = stream.Close()
+
+		// Stream 2: retry target.
+		stream2, accErr := clientMux.AcceptStream()
+		if accErr != nil {
+			return
+		}
+		mu.Lock()
+		acceptedStreams++
+		mu.Unlock()
+		br2 := bufio.NewReader(stream2)
+		_, _ = proto.ReadControlMessage(br2)
+		req, rErr := http.ReadRequest(br2)
+		if rErr != nil {
+			return
+		}
+		_ = req.Body.Close()
+		body := "retried-ok"
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        http.Header{},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+		}
+		_ = resp.Write(stream2)
+		_ = stream2.Close()
+	}()
+
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/req-%d", i+1), nil)
+		req.Host = "ka.test.example.com"
+		req.Header.Set("Connection", "close")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, fmt.Sprintf("reply-%d", i+1), rec.Body.String())
+		assert.Empty(t, rec.Header().Get(headerStreamKeepalive), "internal keepalive header must be stripped")
+	}
+
+	// Third request hits closed pooled stream and transparently retries on a fresh stream.
+	req3 := httptest.NewRequest(http.MethodGet, "/req-3", nil)
+	req3.Host = "ka.test.example.com"
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+	<-done
+
+	assert.Equal(t, http.StatusOK, rec3.Code)
+	assert.Equal(t, "retried-ok", rec3.Body.String())
+
+	mu.Lock()
+	assert.Equal(t, 2, acceptedStreams, "first two requests must share stream 1; third retries on stream 2")
+	mu.Unlock()
+
+	session.drainHTTPPool()
+}
+
+func TestHTTPHandler_NotFoundJSON(t *testing.T) {
+	srv := newTestServer()
+	router := NewRouter("test.example.com")
+	handler := newProxyService(router, srv.registry, srv.config, srv.metrics, &srv.stats, srv.serverCtx)
+
+	req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+	req.Host = "missing.test.example.com"
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.Contains(t, rec.Body.String(), "tunnel not found")
+}
+
+func TestHTTPHandler_IsWebSocketUpgrade_MultiHeader(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Add("Connection", "keep-alive")
+	req.Header.Add("Connection", "Upgrade")
+	assert.True(t, isWebSocketUpgrade(req))
+}
+
+func TestHTTPHandler_CloneAndCleanRequestHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://app.test.example.com/hello", nil)
+	req.RemoteAddr = "203.0.113.10:54321"
+	req.Header.Set("Connection", "close, X-Hop-Secret")
+	req.Header.Set("X-Hop-Secret", "drop-me")
+	req.Header.Set("Keep-Alive", "timeout=5")
+	req.Header.Set("X-Keep", "yes")
+
+	cleaned := cloneAndCleanRequestHeaders(req)
+	assert.Empty(t, cleaned.Get("Connection"))
+	assert.Empty(t, cleaned.Get("X-Hop-Secret"))
+	assert.Empty(t, cleaned.Get("Keep-Alive"))
+	assert.Equal(t, "yes", cleaned.Get("X-Keep"))
+	assert.Equal(t, "203.0.113.10", cleaned.Get("X-Forwarded-For"))
+	assert.Equal(t, "203.0.113.10", cleaned.Get("X-Real-IP"))
+	assert.Equal(t, "http", cleaned.Get("X-Forwarded-Proto"))
+	assert.Equal(t, "app.test.example.com", cleaned.Get("X-Forwarded-Host"))
+}
+
+func TestPooledRequestRetrySafety(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		assert.False(t, retryablePooledRequest(httptest.NewRequest(method, "/", nil)))
+	}
+	assert.True(t, retryablePooledRequest(httptest.NewRequest(http.MethodGet, "/", nil)))
+	assert.False(t, retryablePooledRequest(httptest.NewRequest(http.MethodGet, "/", strings.NewReader("data"))))
+}
+
+func TestRequiredAuthFailsClosedWithoutAuthenticator(t *testing.T) {
+	s := &Server{config: Config{RequireAuth: true}}
+	_, _, _, _, ok := s.handleClientAuth(nil, "test", "127.0.0.1", "127.0.0.1:1")
+	require.False(t, ok)
 }

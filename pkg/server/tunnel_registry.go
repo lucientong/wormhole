@@ -457,11 +457,7 @@ func (tr *tunnelRegistry) ResolveRemote(host, path string) *RouteEntry {
 		return nil
 	}
 
-	hostOnly := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		hostOnly = h
-	}
-	hostOnly = strings.ToLower(hostOnly)
+	hostOnly := strings.ToLower(stripPort(host))
 
 	if route := tr.lookupRemoteByHostname(hostOnly); route != nil {
 		return route
@@ -504,7 +500,7 @@ func (tr *tunnelRegistry) FindPeerBySubdomain(targetSubdomain string, initiator 
 		return nil, "", errP2PTargetNotFound
 	}
 	for _, t := range peer.Tunnels {
-		if t.Subdomain == targetSubdomain {
+		if strings.EqualFold(t.Subdomain, targetSubdomain) {
 			return peer, t.ID, ""
 		}
 	}
@@ -595,49 +591,89 @@ func (tr *tunnelRegistry) sendHeartbeat() {
 // also the retry mechanism for routes that failed to sync at
 // registration time (see registerClusterRoute) — those keep being retried
 // here, indistinguishable from an ordinary refresh, until they succeed.
+// maxRefreshConcurrency bounds parallel state-store refreshes per heartbeat
+// tick so large fleets don't incur N serial RTTs while avoiding Redis floods.
+const maxRefreshConcurrency = 16
+
 func (tr *tunnelRegistry) refreshClusterRoutes() {
 	if tr.stateStore == nil {
 		return
 	}
 
-	clients := tr.Snapshot()
+	type refreshTask struct {
+		client *ClientSession
+		entry  RouteEntry
+	}
 
+	clients := tr.Snapshot()
+	var tasks []refreshTask
 	for _, c := range clients {
 		c.mu.Lock()
-		entries := make([]RouteEntry, len(c.clusterRoutes))
-		copy(entries, c.clusterRoutes)
+		for _, entry := range c.clusterRoutes {
+			tasks = append(tasks, refreshTask{client: c, entry: entry})
+		}
 		c.mu.Unlock()
+	}
+	if len(tasks) == 0 {
+		return
+	}
 
-		for _, entry := range entries {
-			err := tr.stateStore.RegisterRoute(entry)
-			if err == nil {
-				continue
-			}
-			if errors.Is(err, ErrSubdomainConflict) {
-				// This node believed it owned this route (it's in
-				// clusterRoutes) but the cluster now disagrees — the
-				// route was registered locally during a Redis outage
-				// and another node has since claimed the same key for
-				// real. This node's copy is split-brained:
-				// drop the local route immediately so consistency wins
-				// over continuing to serve a route the rest of the
-				// cluster already maps elsewhere.
-				removed := tr.dropLocalClusterRoute(c, entry)
-				log.Error().Err(err).Str("client", c.ID).Str("route", entry.Key()).
-					Bool("removed_local_route", removed).
-					Msg("Cluster: route conflict detected on refresh — dropped this node's local split-brain route")
-				if tr.metrics != nil {
-					tr.metrics.ClusterRouteConflictsTotal.Inc()
-				}
-				continue
-			}
-			log.Warn().Err(err).Str("client", c.ID).Str("route", entry.Key()).
-				Msg("Cluster: failed to refresh route TTL")
+	process := func(task refreshTask) {
+		err := tr.stateStore.RegisterRoute(task.entry)
+		if err == nil {
+			return
+		}
+		if errors.Is(err, ErrSubdomainConflict) {
+			// This node believed it owned this route (it's in
+			// clusterRoutes) but the cluster now disagrees — the
+			// route was registered locally during a Redis outage
+			// and another node has since claimed the same key for
+			// real. This node's copy is split-brained:
+			// drop the local route immediately so consistency wins
+			// over continuing to serve a route the rest of the
+			// cluster already maps elsewhere.
+			removed := tr.dropLocalClusterRoute(task.client, task.entry)
+			log.Error().Err(err).Str("client", task.client.ID).Str("route", task.entry.Key()).
+				Bool("removed_local_route", removed).
+				Msg("Cluster: route conflict detected on refresh — dropped this node's local split-brain route")
 			if tr.metrics != nil {
-				tr.metrics.ClusterRouteSyncFailuresTotal.Inc()
+				tr.metrics.ClusterRouteConflictsTotal.Inc()
 			}
+			return
+		}
+		log.Warn().Err(err).Str("client", task.client.ID).Str("route", task.entry.Key()).
+			Msg("Cluster: failed to refresh route TTL")
+		if tr.metrics != nil {
+			tr.metrics.ClusterRouteSyncFailuresTotal.Inc()
 		}
 	}
+
+	if len(tasks) == 1 {
+		process(tasks[0])
+		return
+	}
+
+	workers := maxRefreshConcurrency
+	if len(tasks) < workers {
+		workers = len(tasks)
+	}
+	ch := make(chan refreshTask, len(tasks))
+	for _, t := range tasks {
+		ch <- t
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for task := range ch {
+				process(task)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // dropLocalClusterRoute removes entry from this node's in-memory router and
@@ -712,27 +748,10 @@ func (tr *tunnelRegistry) Close() {
 	if tr.portAllocator != nil {
 		tr.portAllocator.CloseAll()
 	}
+	tr.wg.Wait()
 	if tr.stateStore != nil {
 		_ = tr.stateStore.Close()
 	}
-	tr.wg.Wait()
-}
-
-// extractSubdomain extracts the subdomain from a host string given the base domain.
-// For example, extractSubdomain("abc123.example.com", "example.com") → "abc123".
-// Returns an empty string if the host is not a subdomain of domain.
-func extractSubdomain(host, domain string) string {
-	suffix := "." + domain
-	if strings.HasSuffix(host, suffix) {
-		return strings.TrimSuffix(host, suffix)
-	}
-	// Strip port if present.
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		if strings.HasSuffix(h, suffix) {
-			return strings.TrimSuffix(h, suffix)
-		}
-	}
-	return ""
 }
 
 // TCPPortAllocator manages TCP port allocation for raw TCP tunnels.
