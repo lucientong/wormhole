@@ -17,9 +17,10 @@
 //   - DATA (0x01): Regular data frame
 //   - WINDOW_UPDATE (0x02): Flow control window update
 //   - PING (0x03): Keep-alive ping
-//   - CLOSE (0x04): Stream close notification
-//   - HANDSHAKE (0x05): Initial handshake frame
-//   - ERROR (0x06): Error notification
+//   - PONG (0x04): Keep-alive ping response
+//   - CLOSE (0x05): Stream close notification
+//   - HANDSHAKE (0x06): Initial handshake frame
+//   - ERROR (0x07): Error notification
 //
 // # Usage
 //

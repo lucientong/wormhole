@@ -454,6 +454,29 @@ func TestFrameCodec_WithMaxPayloadSize(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrPayloadTooLarge)
 	})
+
+	t.Run("reject large payload on encode", func(t *testing.T) {
+		var buf bytes.Buffer
+		frame := NewDataFrame(1, make([]byte, 200))
+		err := smallCodec.Encode(&buf, frame)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrPayloadTooLarge)
+	})
+
+	t.Run("reject invalid control frame payload length on decode", func(t *testing.T) {
+		codec := NewFrameCodec()
+		for _, ft := range []FrameType{FrameWindowUpdate, FramePing, FramePong} {
+			for _, badLen := range []uint32{0, 2, 5, 1024} {
+				header := make([]byte, FrameHeaderSize)
+				header[0] = FrameVersion
+				header[1] = byte(ft)
+				binary.BigEndian.PutUint32(header[6:10], badLen)
+
+				_, err := codec.Decode(bytes.NewReader(header))
+				require.Error(t, err, "type=%s len=%d should fail", ft, badLen)
+			}
+		}
+	})
 }
 
 func TestDefaultCodec(t *testing.T) {

@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// windowAutoTuneInterval is the threshold elapsed time between consecutive
+// WINDOW_UPDATE frames below which Stream doubles its receive window up to
+// MaxWindowSize.
+const windowAutoTuneInterval = 200 * time.Millisecond
 
 // Stream state constants.
 const (
@@ -16,6 +22,15 @@ const (
 	streamStateRemoteClose
 	streamStateClosed
 )
+
+// recvChunk holds a slice of received data waiting to be read by the stream
+// consumer. When poolPtr is non-nil, it owns a buffer borrowed from
+// Mux.recvBufPool and must be returned once consumed or when the stream closes.
+type recvChunk struct {
+	buf     []byte
+	off     int
+	poolPtr *[]byte
+}
 
 // StreamConfig contains configuration for a stream.
 type StreamConfig struct {
@@ -46,12 +61,16 @@ type Stream struct {
 	mux    *Mux
 
 	// State management
-	state     uint32
-	stateLock sync.Mutex
-	closeOnce sync.Once
+	state       uint32
+	stateLock   sync.Mutex
+	closeOnce   sync.Once
+	closeChOnce sync.Once
 
-	// Read side
-	readBuffer  *ringBuffer
+	// Read side: lightweight FIFO queue of pooled byte slices (avoids eager
+	// 64KB ringBuffer allocation per stream).
+	recvQueue   []recvChunk
+	recvHead    int
+	recvBytes   int
 	readCond    *sync.Cond
 	readTimeout time.Time
 	readLock    sync.Mutex
@@ -62,29 +81,32 @@ type Stream struct {
 	writeTimeout time.Time
 	writeLock    sync.Mutex
 
-	// Receive window tracking
-	recvWindow     int64
-	recvWindowLock sync.Mutex
+	// Receive window tracking & auto-tuning (lock-free atomics)
+	recvWindow    atomic.Int64
+	curRecvWindow atomic.Uint32
+	lastWinUpdate atomic.Int64
 
 	// Close notification
 	closeCh chan struct{}
 
-	// Error from remote
+	// Error from remote (protected by readLock)
 	remoteErr error
 }
 
 // newStream creates a new stream with the given ID and configuration.
 func newStream(id uint32, config StreamConfig, mux *Mux) *Stream {
+	if config.ReadBufferSize < 0 {
+		config.ReadBufferSize = DefaultStreamConfig().ReadBufferSize
+	}
 	s := &Stream{
 		id:         id,
 		config:     config,
 		mux:        mux,
 		state:      streamStateOpen,
-		readBuffer: newRingBuffer(config.ReadBufferSize),
 		sendWindow: int64(config.WindowSize),
-		recvWindow: int64(config.WindowSize),
 		closeCh:    make(chan struct{}),
 	}
+	s.curRecvWindow.Store(config.WindowSize)
 	s.readCond = sync.NewCond(&s.readLock)
 	s.sendCond = sync.NewCond(&s.writeLock)
 	return s
@@ -102,77 +124,118 @@ func (s *Stream) Read(p []byte) (int, error) {
 }
 
 // ReadContext reads data from the stream like Read, but additionally
-// unblocks with ctx.Err() as soon as ctx is canceled. Without this,
-// a caller that opened the stream with a cancelable context (e.g.
-// OpenStreamContext) had no way to interrupt a subsequent blocking Read —
-// only SetReadDeadline or closing the stream/mux could do so. Read delegates
-// here with context.Background(), which has a nil Done channel, so the
-// hot data-copy path (io.Copy et al., which always calls plain Read) pays
-// no extra cost: no watcher goroutine is spawned when ctx can never fire.
+// unblocks with ctx.Err() as soon as ctx is canceled. Uses context.AfterFunc
+// so no watcher goroutine is spawned for context.Background() or cancelable
+// contexts until cancellation actually fires.
 func (s *Stream) ReadContext(ctx context.Context, p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 
-	if cancelDone := ctx.Done(); cancelDone != nil {
-		stop := make(chan struct{})
-		defer close(stop)
-		go func() {
-			select {
-			case <-cancelDone:
-				s.readCond.Broadcast()
-			case <-stop:
-			}
-		}()
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			s.readLock.Lock()
+			s.readCond.Broadcast()
+			s.readLock.Unlock()
+		})
+		defer stop()
 	}
 
 	s.readLock.Lock()
-	defer s.readLock.Unlock()
 
 	for {
 		if err := ctx.Err(); err != nil {
+			s.readLock.Unlock()
 			return 0, err
+		}
+
+		// Try to read from queue before returning EOF/error so buffered data
+		// is always drained completely.
+		if s.recvBytes > 0 {
+			n := s.drainChunks(p)
+			s.readLock.Unlock()
+			s.updateRecvWindow(n)
+			return n, nil
 		}
 
 		// Check if stream is closed
 		state := atomic.LoadUint32(&s.state)
 		if state == streamStateClosed || state == streamStateRemoteClose {
-			// Drain any remaining data in buffer first
-			if s.readBuffer.Len() > 0 {
-				n := s.readBuffer.Read(p)
-				s.updateRecvWindow(n)
-				return n, nil
-			}
-			if s.remoteErr != nil {
-				return 0, s.remoteErr
+			remoteErr := s.remoteErr
+			s.readLock.Unlock()
+			if remoteErr != nil {
+				return 0, remoteErr
 			}
 			return 0, io.EOF
 		}
 
-		// Try to read from buffer
-		if s.readBuffer.Len() > 0 {
-			n := s.readBuffer.Read(p)
-			s.updateRecvWindow(n)
-			return n, nil
-		}
-
 		// Check timeout
 		if !s.readTimeout.IsZero() {
-			if time.Now().After(s.readTimeout) {
+			timeout := time.Until(s.readTimeout)
+			if timeout <= 0 {
+				s.readLock.Unlock()
 				return 0, ErrTimeout
 			}
-			// Wait with timeout
-			timeout := time.Until(s.readTimeout)
 			timer := time.AfterFunc(timeout, func() {
+				s.readLock.Lock()
 				s.readCond.Broadcast()
+				s.readLock.Unlock()
 			})
 			s.readCond.Wait()
 			timer.Stop()
 		} else {
-			// Wait indefinitely
 			s.readCond.Wait()
 		}
 	}
+}
+
+// drainChunks copies queued data into p and returns completed pooled buffers
+// to Mux.recvBufPool. Caller must hold s.readLock.
+func (s *Stream) drainChunks(p []byte) int {
+	n := 0
+	for n < len(p) && s.recvHead < len(s.recvQueue) {
+		c := &s.recvQueue[s.recvHead]
+		copied := copy(p[n:], c.buf[c.off:])
+		n += copied
+		c.off += copied
+		s.recvBytes -= copied
+		if c.off >= len(c.buf) {
+			if c.poolPtr != nil && s.mux != nil {
+				s.mux.putRecvBuf(c.poolPtr)
+			}
+			c.buf = nil
+			c.poolPtr = nil
+			c.off = 0
+			s.recvHead++
+		}
+	}
+
+	if s.recvHead == len(s.recvQueue) {
+		s.recvQueue = s.recvQueue[:0]
+		s.recvHead = 0
+	} else if s.recvHead > 0 && s.recvHead >= cap(s.recvQueue)/2 {
+		remaining := copy(s.recvQueue, s.recvQueue[s.recvHead:])
+		for i := remaining; i < len(s.recvQueue); i++ {
+			s.recvQueue[i] = recvChunk{}
+		}
+		s.recvQueue = s.recvQueue[:remaining]
+		s.recvHead = 0
+	}
+	return n
+}
+
+// releaseRecvQueue frees all remaining pooled chunks in the receive queue.
+// Caller must hold s.readLock.
+func (s *Stream) releaseRecvQueue() {
+	for i := s.recvHead; i < len(s.recvQueue); i++ {
+		if s.recvQueue[i].poolPtr != nil && s.mux != nil {
+			s.mux.putRecvBuf(s.recvQueue[i].poolPtr)
+		}
+		s.recvQueue[i] = recvChunk{}
+	}
+	s.recvQueue = s.recvQueue[:0]
+	s.recvHead = 0
+	s.recvBytes = 0
 }
 
 // Write writes data to the stream.
@@ -183,8 +246,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 // waitForSendWindow blocks until the send window has space, the stream
 // closes, ctx is canceled, or the write deadline expires. Callers must
-// hold s.writeLock. Split out of WriteContext to keep its cyclomatic
-// complexity in check.
+// hold s.writeLock.
 func (s *Stream) waitForSendWindow(ctx context.Context) error {
 	for atomic.LoadInt64(&s.sendWindow) <= 0 {
 		if err := ctx.Err(); err != nil {
@@ -200,12 +262,14 @@ func (s *Stream) waitForSendWindow(ctx context.Context) error {
 			s.sendCond.Wait()
 			continue
 		}
-		if time.Now().After(s.writeTimeout) {
+		timeout := time.Until(s.writeTimeout)
+		if timeout <= 0 {
 			return ErrTimeout
 		}
-		timeout := time.Until(s.writeTimeout)
 		timer := time.AfterFunc(timeout, func() {
+			s.writeLock.Lock()
 			s.sendCond.Broadcast()
+			s.writeLock.Unlock()
 		})
 		s.sendCond.Wait()
 		timer.Stop()
@@ -215,23 +279,24 @@ func (s *Stream) waitForSendWindow(ctx context.Context) error {
 
 // WriteContext writes data to the stream like Write, but additionally
 // unblocks with ctx.Err() as soon as ctx is canceled, while
-// waiting for send-window space. See ReadContext for why this costs
-// nothing on the hot data-copy path, which always calls plain Write.
+// waiting for send-window space.
 func (s *Stream) WriteContext(ctx context.Context, p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 
-	if cancelDone := ctx.Done(); cancelDone != nil {
-		stop := make(chan struct{})
-		defer close(stop)
-		go func() {
-			select {
-			case <-cancelDone:
-				s.sendCond.Broadcast()
-			case <-stop:
-			}
-		}()
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			s.writeLock.Lock()
+			s.sendCond.Broadcast()
+			s.writeLock.Unlock()
+		})
+		defer stop()
+	}
+
+	maxFrame := int(DefaultFramePayloadSize)
+	if s.mux != nil && s.mux.config.MaxFrameSize > 0 {
+		maxFrame = int(s.mux.config.MaxFrameSize)
 	}
 
 	s.writeLock.Lock()
@@ -260,8 +325,8 @@ func (s *Stream) WriteContext(ctx context.Context, p []byte) (int, error) {
 		if int64(toSend) > window {
 			toSend = int(window)
 		}
-		if toSend > int(DefaultFramePayloadSize) {
-			toSend = int(DefaultFramePayloadSize)
+		if toSend > maxFrame {
+			toSend = maxFrame
 		}
 
 		// Send the data
@@ -277,6 +342,59 @@ func (s *Stream) WriteContext(ctx context.Context, p []byte) (int, error) {
 	return written, nil
 }
 
+// closeDone closes s.closeCh exactly once.
+func (s *Stream) closeDone() {
+	s.closeChOnce.Do(func() {
+		close(s.closeCh)
+	})
+}
+
+// CloseWrite closes the write side of the stream (half-close) while keeping
+// the read side open until the remote side closes.
+func (s *Stream) CloseWrite() error {
+	s.stateLock.Lock()
+	state := atomic.LoadUint32(&s.state)
+	switch state {
+	case streamStateClosed, streamStateLocalClose:
+		s.stateLock.Unlock()
+		return nil
+	case streamStateRemoteClose:
+		atomic.StoreUint32(&s.state, streamStateClosed)
+		s.stateLock.Unlock()
+
+		var closeErr error
+		if s.mux != nil && !s.mux.IsClosed() {
+			closeErr = s.mux.sendClose(s.id)
+		}
+
+		s.closeDone()
+		s.readLock.Lock()
+		s.readCond.Broadcast()
+		s.readLock.Unlock()
+		s.writeLock.Lock()
+		s.sendCond.Broadcast()
+		s.writeLock.Unlock()
+
+		if s.mux != nil {
+			s.mux.removeStream(s.id)
+		}
+		return closeErr
+	default:
+		atomic.StoreUint32(&s.state, streamStateLocalClose)
+		s.stateLock.Unlock()
+
+		var closeErr error
+		if s.mux != nil && !s.mux.IsClosed() {
+			closeErr = s.mux.sendClose(s.id)
+		}
+
+		s.writeLock.Lock()
+		s.sendCond.Broadcast()
+		s.writeLock.Unlock()
+		return closeErr
+	}
+}
+
 // Close closes the stream.
 func (s *Stream) Close() error {
 	return s.closeWithError(nil)
@@ -286,19 +404,22 @@ func (s *Stream) Close() error {
 // This is used when the mux itself is closing to avoid deadlocks.
 func (s *Stream) forceClose() {
 	s.closeOnce.Do(func() {
+		s.stateLock.Lock()
 		atomic.StoreUint32(&s.state, streamStateClosed)
+		s.stateLock.Unlock()
 
-		// Close notification channel
-		select {
-		case <-s.closeCh:
-			// Already closed
-		default:
-			close(s.closeCh)
-		}
+		s.closeDone()
 
-		// Wake up any waiting readers/writers
+		// Wake up any waiting readers/writers while holding their locks to
+		// prevent lost wakeups.
+		s.readLock.Lock()
+		s.releaseRecvQueue()
 		s.readCond.Broadcast()
+		s.readLock.Unlock()
+
+		s.writeLock.Lock()
 		s.sendCond.Broadcast()
+		s.writeLock.Unlock()
 	})
 }
 
@@ -306,26 +427,32 @@ func (s *Stream) forceClose() {
 func (s *Stream) closeWithError(err error) error {
 	var closeErr error
 	s.closeOnce.Do(func() {
+		sendCloseFrame := false
+
 		s.stateLock.Lock()
 		state := atomic.LoadUint32(&s.state)
-
 		switch state {
 		case streamStateClosed:
 			s.stateLock.Unlock()
 			return
 		case streamStateRemoteClose:
-			// Remote already closed, just transition to fully closed
 			atomic.StoreUint32(&s.state, streamStateClosed)
-		default:
-			// Send close frame (don't hold stateLock while sending)
-			atomic.StoreUint32(&s.state, streamStateLocalClose)
 			s.stateLock.Unlock()
+		case streamStateLocalClose:
+			// CloseWrite already sent the CLOSE frame.
+			atomic.StoreUint32(&s.state, streamStateClosed)
+			s.stateLock.Unlock()
+		default:
+			atomic.StoreUint32(&s.state, streamStateLocalClose)
+			sendCloseFrame = true
+			s.stateLock.Unlock()
+		}
 
-			// Send close frame - ignore error as connection may be closed
-			if s.mux != nil && !s.mux.IsClosed() {
-				closeErr = s.mux.sendClose(s.id)
-			}
+		if sendCloseFrame && s.mux != nil && !s.mux.IsClosed() {
+			closeErr = s.mux.sendClose(s.id)
+		}
 
+		if sendCloseFrame {
 			s.stateLock.Lock()
 			s.readLock.Lock()
 			hasRemoteErr := s.remoteErr != nil
@@ -333,20 +460,21 @@ func (s *Stream) closeWithError(err error) error {
 			if err == nil && !hasRemoteErr {
 				atomic.StoreUint32(&s.state, streamStateClosed)
 			}
-		}
-		s.stateLock.Unlock()
-
-		// Close notification channel (safe to call multiple times due to closeOnce)
-		select {
-		case <-s.closeCh:
-			// Already closed
-		default:
-			close(s.closeCh)
+			s.stateLock.Unlock()
 		}
 
-		// Wake up any waiting readers/writers
+		s.closeDone()
+
+		// Release unread pooled chunks and wake readers/writers under their
+		// locks to prevent lost wakeups.
+		s.readLock.Lock()
+		s.releaseRecvQueue()
 		s.readCond.Broadcast()
+		s.readLock.Unlock()
+
+		s.writeLock.Lock()
 		s.sendCond.Broadcast()
+		s.writeLock.Unlock()
 
 		// Remove from mux
 		if s.mux != nil {
@@ -368,8 +496,8 @@ func (s *Stream) SetDeadline(t time.Time) error {
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.readLock.Lock()
 	s.readTimeout = t
-	s.readLock.Unlock()
 	s.readCond.Broadcast()
+	s.readLock.Unlock()
 	return nil
 }
 
@@ -377,8 +505,8 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 func (s *Stream) SetWriteDeadline(t time.Time) error {
 	s.writeLock.Lock()
 	s.writeTimeout = t
-	s.writeLock.Unlock()
 	s.sendCond.Broadcast()
+	s.writeLock.Unlock()
 	return nil
 }
 
@@ -393,37 +521,72 @@ func (s *Stream) Done() <-chan struct{} {
 	return s.closeCh
 }
 
-// receiveData is called by the mux when data is received for this stream.
+// receiveData copies data into the stream's receive queue.
 func (s *Stream) receiveData(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
 
+	var buf []byte
+	var poolPtr *[]byte
+	if s.mux != nil {
+		buf, poolPtr = s.mux.getRecvBuf(len(data))
+	}
+	if poolPtr == nil {
+		buf = make([]byte, len(data))
+	}
+	copy(buf, data)
+
+	err := s.receiveDataOwned(buf, poolPtr)
+	if err != nil && poolPtr != nil && s.mux != nil {
+		s.mux.putRecvBuf(poolPtr)
+	}
+	return err
+}
+
+// receiveDataOwned enqueues buf directly without copying. When it returns nil,
+// Stream takes ownership of poolPtr and will return it to Mux.recvBufPool when
+// consumed or closed. When it returns a non-nil error, the caller retains
+// ownership of poolPtr.
+func (s *Stream) receiveDataOwned(data []byte, poolPtr *[]byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+
 	s.readLock.Lock()
-	defer s.readLock.Unlock()
 
 	// Check if stream is closed
 	state := atomic.LoadUint32(&s.state)
-	if state == streamStateClosed || state == streamStateLocalClose {
+	// CloseWrite only ends the outbound direction. The peer can still reply.
+	if state == streamStateClosed || state == streamStateRemoteClose {
+		s.readLock.Unlock()
 		return ErrStreamClosed
 	}
 
-	// Write to buffer
-	written := s.readBuffer.Write(data)
-	if written < len(data) {
-		// Buffer full, this shouldn't happen with proper flow control
+	// Enforce a generous upper bound to prevent unbounded memory growth from
+	// a misbehaving peer ignoring flow control.
+	maxBuf := uint64(s.config.MaxWindowSize)
+	if maxBuf == 0 {
+		maxBuf = uint64(DefaultStreamConfig().MaxWindowSize)
+	}
+	if uint64(s.recvBytes)+uint64(len(data)) > maxBuf*2 {
+		s.readLock.Unlock()
 		return errors.New("read buffer full")
 	}
 
-	// Wake up reader
+	s.recvQueue = append(s.recvQueue, recvChunk{buf: data, poolPtr: poolPtr})
+	s.recvBytes += len(data)
 	s.readCond.Signal()
+	s.readLock.Unlock()
 	return nil
 }
 
 // receiveWindowUpdate is called when a window update is received.
 func (s *Stream) receiveWindowUpdate(increment uint32) {
+	s.writeLock.Lock()
 	atomic.AddInt64(&s.sendWindow, int64(increment))
 	s.sendCond.Broadcast()
+	s.writeLock.Unlock()
 }
 
 // receiveClose is called when a close frame is received.
@@ -436,15 +599,21 @@ func (s *Stream) receiveClose() {
 		s.stateLock.Unlock()
 		return
 	case streamStateLocalClose:
-		// We already closed, now fully closed
 		atomic.StoreUint32(&s.state, streamStateClosed)
 	default:
 		atomic.StoreUint32(&s.state, streamStateRemoteClose)
 	}
 	s.stateLock.Unlock()
 
-	// Wake up readers
+	if state == streamStateLocalClose {
+		s.closeDone()
+		if s.mux != nil {
+			s.mux.removeStream(s.id)
+		}
+	}
+	s.readLock.Lock()
 	s.readCond.Broadcast()
+	s.readLock.Unlock()
 }
 
 // receiveError is called when an error frame is received.
@@ -455,26 +624,63 @@ func (s *Stream) receiveError(code uint32, message string) {
 	s.receiveClose()
 }
 
-// updateRecvWindow updates the receive window and sends window update if needed.
+// updateRecvWindow updates the receive window and sends a WINDOW_UPDATE frame
+// once half the current receive window has been consumed. Callers must NOT
+// hold s.readLock. If the control queue is temporarily full, the un-acked
+// credits are restored to s.recvWindow so they are retried on the next Read.
 func (s *Stream) updateRecvWindow(bytesRead int) {
-	s.recvWindowLock.Lock()
-	s.recvWindow += int64(bytesRead)
-
-	// Send window update when we've consumed half the window
-	threshold := int64(s.config.WindowSize / 2)
-	if s.recvWindow >= threshold {
-		if s.recvWindow > int64(^uint32(0)) {
-			s.recvWindow = int64(^uint32(0))
-		}
-		increment := uint32(s.recvWindow) // #nosec G115 - clamped above
-		s.recvWindow = 0
-		s.recvWindowLock.Unlock()
-
-		// Send window update frame (ignore error, best effort)
-		_ = s.mux.sendWindowUpdate(s.id, increment)
+	if bytesRead <= 0 || s.mux == nil {
 		return
 	}
-	s.recvWindowLock.Unlock()
+
+	accum := s.recvWindow.Add(int64(bytesRead))
+	cur := s.curRecvWindow.Load()
+	threshold := int64(cur / 2)
+	if threshold == 0 || accum < threshold {
+		return
+	}
+
+	if !s.recvWindow.CompareAndSwap(accum, 0) {
+		return
+	}
+
+	totalInc := uint64(accum)
+
+	grownFrom, grownTo := s.growRecvWindow(cur)
+	totalInc += uint64(grownTo - grownFrom)
+
+	if totalInc > math.MaxUint32 {
+		s.recvWindow.Add(int64(totalInc - math.MaxUint32)) // #nosec G115 - bounded difference
+		totalInc = math.MaxUint32
+	}
+
+	sent, _ := s.mux.trySendWindowUpdate(s.id, uint32(totalInc)) // #nosec G115 - clamped above
+	if !sent && !s.mux.IsClosed() {
+		if grownTo != 0 && s.curRecvWindow.CompareAndSwap(grownTo, grownFrom) {
+			totalInc -= uint64(grownTo - grownFrom)
+		}
+		s.recvWindow.Add(int64(totalInc)) // #nosec G115 - bounded by window size
+	}
+}
+
+func (s *Stream) growRecvWindow(cur uint32) (grownFrom, grownTo uint32) {
+	if maxWin := s.config.MaxWindowSize; cur > 0 && cur < maxWin {
+		now := time.Now().UnixNano()
+		prev := s.lastWinUpdate.Load()
+		if prev != 0 && now-prev < windowAutoTuneInterval.Nanoseconds() {
+			next := uint64(cur) * 2
+			if next > uint64(maxWin) {
+				next = uint64(maxWin)
+			}
+			if next > uint64(cur) && s.curRecvWindow.CompareAndSwap(cur, uint32(next)) {
+				grownFrom = cur
+				grownTo = uint32(next)
+			}
+		}
+		s.lastWinUpdate.Store(now)
+	}
+
+	return grownFrom, grownTo
 }
 
 // RemoteError represents an error received from the remote end.

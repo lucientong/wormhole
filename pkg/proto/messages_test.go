@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"testing"
 
 	pbpkg "github.com/lucientong/wormhole/pkg/proto/pb"
@@ -387,7 +388,7 @@ func TestDecodeControlMessage_JSONFallback(t *testing.T) {
 	// Simulate a v1 client sending a JSON-encoded AuthRequest.
 	jsonPayload := `{"type":1,"auth_request":{"token":"old-token","version":"v0.3.0","subdomain":"legacy"}}`
 
-	decoded, err := DecodeControlMessage([]byte(jsonPayload))
+	decoded, err := DecodeControlMessage([]byte(" \r\n\t" + jsonPayload))
 	require.NoError(t, err)
 	require.NotNil(t, decoded.AuthRequest)
 	assert.Equal(t, "old-token", decoded.AuthRequest.Token)
@@ -530,6 +531,56 @@ func TestReadControlMessage_TooLarge(t *testing.T) {
 	_, err := ReadControlMessage(&buf)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "too large")
+}
+
+// TestReadControlMessage_ZeroLength verifies that 0-length control frames are rejected.
+func TestReadControlMessage_ZeroLength(t *testing.T) {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x00, 0x00, 0x00, 0x00})
+	_, err := ReadControlMessage(&buf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty")
+}
+
+type shortControlWriter struct{}
+
+func (shortControlWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+func TestWriteControlMessageRejectsShortWrite(t *testing.T) {
+	require.ErrorIs(t, WriteControlMessage(shortControlWriter{}, NewAuthRequest("token", "v1", "app")), io.ErrShortWrite)
+}
+
+type writeCountWriter struct {
+	bytes.Buffer
+	writes int
+}
+
+func (w *writeCountWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.Buffer.Write(p)
+}
+
+// TestWriteControlMessage_SingleWrite verifies the length prefix and payload
+// are written in a single Write call.
+func TestWriteControlMessage_SingleWrite(t *testing.T) {
+	var w writeCountWriter
+	msg := NewAuthRequest("token", "v1", "app")
+	require.NoError(t, WriteControlMessage(&w, msg))
+	assert.Equal(t, 1, w.writes, "WriteControlMessage must coalesce header and payload into one Write")
+
+	decoded, err := ReadControlMessage(&w.Buffer)
+	require.NoError(t, err)
+	assert.Equal(t, MessageTypeAuthRequest, decoded.Type)
+}
+
+// TestWriteControlMessage_TooLarge verifies oversized messages are rejected on write.
+func TestWriteControlMessage_TooLarge(t *testing.T) {
+	big := make([]byte, maxControlMessageSize+1)
+	msg := NewAuthRequest(string(big), "v1", "app")
+	var buf bytes.Buffer
+	err := WriteControlMessage(&buf, msg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "too large")
+	assert.Zero(t, buf.Len())
 }
 
 // TestWriteReadControlMessage_Sequential verifies that multiple messages can

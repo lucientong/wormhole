@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -372,13 +373,12 @@ func parseBindingResponse(data []byte, expectedTxID [12]byte) (*Endpoint, error)
 	}
 
 	// Parse attributes.
-	msgLen := binary.BigEndian.Uint16(data[2:4])
-	attrs := data[stunHeaderSize:]
-	if int(msgLen) > len(attrs) {
-		return nil, fmt.Errorf("truncated message: declared %d, have %d", msgLen, len(attrs))
+	msgLen := int(binary.BigEndian.Uint16(data[2:4]))
+	attrs := bytes.NewBuffer(data[stunHeaderSize:])
+	if attrs.Len() < msgLen {
+		return nil, fmt.Errorf("truncated message: declared %d, have %d", msgLen, attrs.Len())
 	}
-
-	return extractMappedAddress(attrs[:msgLen], txID)
+	return extractMappedAddress(attrs.Next(msgLen), txID)
 }
 
 // extractMappedAddress iterates STUN attributes and returns the first mapped address found.
@@ -388,9 +388,9 @@ func extractMappedAddress(attrs []byte, txID [12]byte) (*Endpoint, error) {
 	var mapped *Endpoint
 	for len(attrs) >= 4 {
 		attrType := binary.BigEndian.Uint16(attrs[0:2])
-		attrLen := binary.BigEndian.Uint16(attrs[2:4])
+		attrLen := int(binary.BigEndian.Uint16(attrs[2:4]))
 
-		if int(attrLen)+4 > len(attrs) {
+		if attrLen > len(attrs)-4 {
 			break
 		}
 
@@ -410,7 +410,7 @@ func extractMappedAddress(attrs []byte, txID [12]byte) (*Endpoint, error) {
 		}
 
 		// Advance to next attribute (4-byte aligned).
-		advance := 4 + int(attrLen)
+		advance := 4 + attrLen
 		if advance%4 != 0 {
 			advance += 4 - (advance % 4)
 		}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,15 +19,26 @@ import (
 // sendLoop doc comment) — otherwise a send on a nil channel blocks
 // forever with nothing draining it in these unstarted-mux tests.
 func newBareTestMux() *Mux {
-	return &Mux{
-		streams:    make(map[uint32]*Stream),
-		closeCh:    make(chan struct{}),
-		sendCh:     make(chan *Frame, 64),
-		ctrlCh:     make(chan *Frame, 64),
-		config:     DefaultMuxConfig(),
-		codec:      NewFrameCodec(),
-		streamLock: sync.RWMutex{},
+	m := &Mux{
+		closeCh:     make(chan struct{}),
+		sendCh:      make(chan *Frame, 64),
+		ctrlCh:      make(chan *Frame, 64),
+		config:      DefaultMuxConfig(),
+		codec:       NewFrameCodec(),
+		bufPoolSize: DefaultFramePayloadSize,
 	}
+	m.dataBufPool.New = func() any {
+		buf := make([]byte, DefaultFramePayloadSize)
+		return &buf
+	}
+	m.recvBufPool.New = func() any {
+		buf := make([]byte, DefaultFramePayloadSize)
+		return &buf
+	}
+	m.framePool.New = func() any {
+		return &Frame{}
+	}
+	return m
 }
 
 func TestRingBuffer_Basic(t *testing.T) {
@@ -184,7 +194,7 @@ func TestStream_ID(t *testing.T) {
 
 func TestStream_IsClosed(t *testing.T) {
 	mux := newBareTestMux()
-	mux.streams[1] = nil // Prevent nil pointer
+	mux.streams.Store(uint32(1), (*Stream)(nil)) // Prevent nil pointer
 
 	s := newStream(1, DefaultStreamConfig(), mux)
 	assert.False(t, s.IsClosed())
@@ -303,7 +313,7 @@ func TestStream_ReceiveWindowUpdate(t *testing.T) {
 
 func TestStream_Done(t *testing.T) {
 	mux := newBareTestMux()
-	mux.streams[1] = nil
+	mux.streams.Store(uint32(1), (*Stream)(nil))
 
 	s := newStream(1, DefaultStreamConfig(), mux)
 
@@ -583,7 +593,7 @@ func TestStream_WriteAfterMuxClose(t *testing.T) {
 // is a no-op when the stream is already in streamStateClosed.
 func TestStream_ReceiveClose_AlreadyClosed(t *testing.T) {
 	mux := newBareTestMux()
-	mux.streams[1] = nil
+	mux.streams.Store(uint32(1), (*Stream)(nil))
 
 	s := newStream(1, DefaultStreamConfig(), mux)
 
@@ -599,7 +609,7 @@ func TestStream_ReceiveClose_AlreadyClosed(t *testing.T) {
 // transitions from streamStateLocalClose to streamStateClosed.
 func TestStream_ReceiveClose_FromLocalClose(t *testing.T) {
 	mux := newBareTestMux()
-	mux.streams[1] = nil
+	mux.streams.Store(uint32(1), (*Stream)(nil))
 
 	s := newStream(1, DefaultStreamConfig(), mux)
 
@@ -642,6 +652,114 @@ func TestDefaultStreamConfig(t *testing.T) {
 	assert.Equal(t, uint32(256*1024), config.WindowSize)
 	assert.Equal(t, uint32(16*1024*1024), config.MaxWindowSize)
 	assert.Equal(t, 64*1024, config.ReadBufferSize)
+}
+
+func TestStream_CloseWrite_HalfClose(t *testing.T) {
+	clientConn, serverConn := testConn()
+
+	cfg := DefaultMuxConfig()
+	cfg.KeepAliveInterval = 0
+
+	serverMux, err := Server(serverConn, cfg)
+	require.NoError(t, err)
+	defer serverMux.Close()
+
+	clientMux, err := Client(clientConn, cfg)
+	require.NoError(t, err)
+	defer clientMux.Close()
+
+	cs, err := clientMux.OpenStream()
+	require.NoError(t, err)
+	defer cs.Close()
+
+	ss, err := serverMux.AcceptStream()
+	require.NoError(t, err)
+	defer ss.Close()
+
+	// Client sends request and half-closes write side.
+	_, err = cs.Write([]byte("request"))
+	require.NoError(t, err)
+	require.NoError(t, cs.CloseWrite())
+
+	// Further writes on client must fail with ErrStreamClosed.
+	_, err = cs.Write([]byte("after-half-close"))
+	assert.ErrorIs(t, err, ErrStreamClosed)
+
+	// Server reads request, then EOF.
+	buf := make([]byte, 64)
+	n, err := ss.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "request", string(buf[:n]))
+	_, err = ss.Read(buf)
+	assert.ErrorIs(t, err, io.EOF)
+
+	// A response may arrive only after the peer has observed EOF.
+	_, err = ss.Write([]byte("reply"))
+	require.NoError(t, err)
+	require.NoError(t, ss.CloseWrite())
+	require.NoError(t, cs.SetReadDeadline(time.Now().Add(time.Second)))
+	got, err := io.ReadAll(cs)
+	require.NoError(t, err)
+	require.Equal(t, "reply", string(got))
+	require.Eventually(t, func() bool { return clientMux.NumStreams() == 0 }, time.Second, time.Millisecond)
+}
+
+func TestStream_UpdateRecvWindow_RestoresCreditsOnFullCtrlCh(t *testing.T) {
+	mux := newBareTestMux()
+	for range cap(mux.ctrlCh) {
+		mux.ctrlCh <- NewPingFrame(1)
+	}
+
+	cfg := DefaultStreamConfig()
+	cfg.WindowSize = 1024
+	cfg.MaxWindowSize = 1024
+	s := newStream(1, cfg, mux)
+
+	// Consume threshold bytes while ctrlCh is saturated.
+	s.updateRecvWindow(600)
+	assert.Equal(t, uint64(1), mux.CtrlFrameDrops())
+	assert.Equal(t, int64(600), s.recvWindow.Load(), "un-acked credits must be restored on drop")
+
+	// Drain ctrlCh and verify next read retries all accumulated credits.
+	<-mux.ctrlCh
+	s.updateRecvWindow(100)
+	assert.Equal(t, int64(0), s.recvWindow.Load())
+}
+
+func TestStream_DynamicWindowAutoTuning(t *testing.T) {
+	mux := newBareTestMux()
+
+	cfg := DefaultStreamConfig()
+	cfg.WindowSize = 1024
+	cfg.MaxWindowSize = 4096
+	s := newStream(1, cfg, mux)
+
+	// First update establishes baseline timestamp.
+	s.updateRecvWindow(512)
+	assert.Equal(t, uint32(1024), s.curRecvWindow.Load())
+
+	// Immediate second update should double window from 1024 -> 2048.
+	s.updateRecvWindow(512)
+	assert.Equal(t, uint32(2048), s.curRecvWindow.Load())
+
+	// Immediate third update should double window from 2048 -> 4096 (cap).
+	s.updateRecvWindow(1024)
+	assert.Equal(t, uint32(4096), s.curRecvWindow.Load())
+
+	// Further updates must not exceed MaxWindowSize.
+	s.updateRecvWindow(2048)
+	assert.Equal(t, uint32(4096), s.curRecvWindow.Load())
+}
+
+func TestStream_ErrTimeoutIsNetError(t *testing.T) {
+	var netErr interface {
+		Error() string
+		Timeout() bool
+		Temporary() bool
+	}
+	assert.ErrorAs(t, ErrTimeout, &netErr)
+	assert.True(t, netErr.Timeout())
+	assert.True(t, netErr.Temporary())
 }
 
 // Integration test with actual mux would go here once mux is implemented

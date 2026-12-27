@@ -78,20 +78,26 @@ func (t FrameType) IsValid() bool {
 	return t >= FrameData && t <= FrameError // FrameError is 0x07
 }
 
+// timeoutError implements net.Error so callers checking net.Error.Timeout()
+// recognize stream read/write deadline expirations cleanly.
+type timeoutError struct {
+	msg string
+}
+
+func (e *timeoutError) Error() string   { return e.msg }
+func (e *timeoutError) Timeout() bool   { return true }
+func (e *timeoutError) Temporary() bool { return true }
+
 // Frame errors.
 var (
 	ErrInvalidVersion     = errors.New("tunnel: invalid frame version")
 	ErrInvalidFrameType   = errors.New("tunnel: invalid frame type")
 	ErrPayloadTooLarge    = errors.New("tunnel: payload too large")
-	ErrFrameTooShort      = errors.New("tunnel: frame too short")
 	ErrInvalidStreamID    = errors.New("tunnel: invalid stream ID")
 	ErrUnexpectedEOF      = errors.New("tunnel: unexpected EOF")
-	ErrChecksumMismatch   = errors.New("tunnel: checksum mismatch")
-	ErrConnectionClosed   = errors.New("tunnel: connection closed")
 	ErrStreamClosed       = errors.New("tunnel: stream closed")
-	ErrStreamNotFound     = errors.New("tunnel: stream not found")
 	ErrStreamAlreadyExist = errors.New("tunnel: stream already exists")
-	ErrTimeout            = errors.New("tunnel: operation timeout")
+	ErrTimeout            = error(&timeoutError{msg: "tunnel: operation timeout"})
 	ErrMuxClosed          = errors.New("tunnel: mux closed")
 )
 
@@ -118,12 +124,19 @@ type Frame struct {
 	// The length is stored in the header but derived from len(Payload).
 	Payload []byte
 
-	// pooledPayload marks Payload as borrowed from Mux.dataBufPool:
-	// once writeFrame has handed it to the wire, the underlying array is
-	// returned to that pool for reuse instead of left for the GC. Frames
-	// built any other way (control frames, Clone, tests) leave this false
-	// and are never pooled.
-	pooledPayload bool
+	// pooledBuf holds the sync.Pool pointer when Payload was borrowed from
+	// Mux.dataBufPool (send) or Mux.recvBufPool (recv). Storing the pointer
+	// directly avoids the `&full` heap escape when returning buffers to the
+	// pool. Frames constructed via New* helpers or Clone leave this nil.
+	pooledBuf *[]byte
+
+	// pooledFrame marks this Frame struct itself as borrowed from
+	// Mux.framePool so sendLoop/writeFrame/recvLoop knows to return it.
+	pooledFrame bool
+
+	// inline stores small fixed-size control payloads (WINDOW_UPDATE, PING,
+	// PONG) when decoding pooled frames, avoiding a 4-byte heap allocation.
+	inline [4]byte
 }
 
 // NewFrame creates a new frame with the given parameters.
@@ -233,7 +246,6 @@ func (f *Frame) Clone() *Frame {
 // It is safe for concurrent use.
 type FrameCodec struct {
 	maxPayloadSize uint32
-	bufferPool     *sync.Pool
 }
 
 // FrameCodecOption is a function that configures a FrameCodec.
@@ -250,12 +262,6 @@ func WithMaxPayloadSize(size uint32) FrameCodecOption {
 func NewFrameCodec(opts ...FrameCodecOption) *FrameCodec {
 	c := &FrameCodec{
 		maxPayloadSize: MaxFramePayloadSize,
-		bufferPool: &sync.Pool{
-			New: func() interface{} {
-				buf := make([]byte, FrameHeaderSize)
-				return &buf
-			},
-		},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -268,23 +274,28 @@ var DefaultCodec = NewFrameCodec()
 
 // Encode writes the frame to the writer.
 func (c *FrameCodec) Encode(w io.Writer, f *Frame) error {
+	var header [FrameHeaderSize]byte
+	return c.encodeWithHeader(w, f, &header)
+}
+
+// encodeWithHeader writes f to w using caller-provided header scratch space so
+// hot paths (Mux.sendLoop/writeFrame) avoid heap-escaping a 10-byte header
+// array on every frame.
+func (c *FrameCodec) encodeWithHeader(w io.Writer, f *Frame, header *[FrameHeaderSize]byte) error {
 	if err := f.Validate(); err != nil {
 		return err
 	}
+	if uint32(len(f.Payload)) > c.maxPayloadSize { // #nosec G115 - validated by f.Validate() above
+		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(f.Payload), c.maxPayloadSize)
+	}
 
-	// Get header buffer from pool
-	bufPtr := c.bufferPool.Get().(*[]byte)
-	header := *bufPtr
-	defer c.bufferPool.Put(bufPtr)
-
-	// Encode header
 	header[0] = f.Version
 	header[1] = byte(f.Type)
 	binary.BigEndian.PutUint32(header[2:6], f.StreamID)
-	binary.BigEndian.PutUint32(header[6:10], uint32(len(f.Payload))) // #nosec G115 - validated by f.Validate() above
+	binary.BigEndian.PutUint32(header[6:10], uint32(len(f.Payload))) // #nosec G115 - validated above
 
 	// Write header
-	if _, err := w.Write(header); err != nil {
+	if _, err := w.Write(header[:]); err != nil {
 		return fmt.Errorf("write header: %w", err)
 	}
 
@@ -300,20 +311,20 @@ func (c *FrameCodec) Encode(w io.Writer, f *Frame) error {
 
 // Decode reads a frame from the reader.
 func (c *FrameCodec) Decode(r io.Reader) (*Frame, error) {
-	// Get header buffer from pool
-	bufPtr := c.bufferPool.Get().(*[]byte)
-	header := *bufPtr
-	defer c.bufferPool.Put(bufPtr)
+	var header [FrameHeaderSize]byte
+	return c.decodePooled(r, &header, nil, nil, 0)
+}
 
-	// Read header
-	if _, err := io.ReadFull(r, header); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, io.EOF
-		}
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, ErrUnexpectedEOF
-		}
-		return nil, fmt.Errorf("read header: %w", err)
+// decodePooled reads a frame from r using caller-provided header scratch space.
+// When framePool and recvPool are non-nil, FrameData payloads of size <=
+// maxPooledSize are read directly into a pooled buffer and Frame structs are
+// borrowed from framePool; fixed 4-byte control payloads (WINDOW_UPDATE, PING,
+// PONG) are read directly into Frame.inline. Callers own returned
+// pooledBuf/pooledFrame and must return them to the respective pools once
+// finished (or transfer pooledBuf ownership to Stream).
+func (c *FrameCodec) decodePooled(r io.Reader, header *[FrameHeaderSize]byte, framePool, recvPool *sync.Pool, maxPooledSize int) (*Frame, error) {
+	if err := readFrameHeader(r, header); err != nil {
+		return nil, err
 	}
 
 	// Parse header
@@ -322,26 +333,46 @@ func (c *FrameCodec) Decode(r io.Reader) (*Frame, error) {
 	streamID := binary.BigEndian.Uint32(header[2:6])
 	length := binary.BigEndian.Uint32(header[6:10])
 
-	// Validate version
-	if version != FrameVersion {
-		return nil, fmt.Errorf("%w: got %d, want %d", ErrInvalidVersion, version, FrameVersion)
+	if err := c.validateWireHeader(version, frameType, length); err != nil {
+		return nil, err
 	}
 
-	// Validate frame type
-	if !frameType.IsValid() {
-		return nil, fmt.Errorf("%w: %d", ErrInvalidFrameType, frameType)
+	var f *Frame
+	if framePool != nil {
+		f = framePool.Get().(*Frame)
+		f.pooledFrame = true
+	} else {
+		f = &Frame{}
 	}
-
-	// Validate payload length
-	if length > c.maxPayloadSize {
-		return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, length, c.maxPayloadSize)
-	}
+	f.Version = version
+	f.Type = frameType
+	f.StreamID = streamID
+	f.Payload = nil
+	f.pooledBuf = nil
 
 	// Read payload
-	var payload []byte
 	if length > 0 {
-		payload = make([]byte, length)
-		if _, err := io.ReadFull(r, payload); err != nil {
+		switch {
+		case framePool != nil && frameType.fixedPayload():
+			f.Payload = f.inline[:4]
+		case recvPool != nil && frameType == FrameData && int(length) <= maxPooledSize:
+			bufPtr := recvPool.Get().(*[]byte)
+			f.pooledBuf = bufPtr
+			f.Payload = (*bufPtr)[:length]
+		default:
+			f.Payload = make([]byte, length)
+		}
+
+		if _, err := io.ReadFull(r, f.Payload); err != nil {
+			if f.pooledBuf != nil {
+				recvPool.Put(f.pooledBuf)
+				f.pooledBuf = nil
+			}
+			if f.pooledFrame {
+				f.Payload = nil
+				f.pooledFrame = false
+				framePool.Put(f)
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return nil, ErrUnexpectedEOF
 			}
@@ -349,12 +380,54 @@ func (c *FrameCodec) Decode(r io.Reader) (*Frame, error) {
 		}
 	}
 
-	return &Frame{
-		Version:  version,
-		Type:     frameType,
-		StreamID: streamID,
-		Payload:  payload,
-	}, nil
+	return f, nil
+}
+
+func (t FrameType) fixedPayload() bool {
+	return t == FrameWindowUpdate || t == FramePing || t == FramePong
+}
+
+func readFrameHeader(r io.Reader, header *[FrameHeaderSize]byte) error {
+	_, err := io.ReadFull(r, header[:])
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, io.EOF):
+		return io.EOF
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return ErrUnexpectedEOF
+	default:
+		return fmt.Errorf("read header: %w", err)
+	}
+}
+
+func (c *FrameCodec) validateWireHeader(version byte, frameType FrameType, length uint32) error {
+	// Validate version
+	if version != FrameVersion {
+		return fmt.Errorf("%w: got %d, want %d", ErrInvalidVersion, version, FrameVersion)
+	}
+
+	// Validate frame type
+	if !frameType.IsValid() {
+		return fmt.Errorf("%w: %d", ErrInvalidFrameType, frameType)
+	}
+
+	// Validate payload length
+	if length > c.maxPayloadSize {
+		return fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, length, c.maxPayloadSize)
+	}
+
+	// Enforce exact payload length for fixed-size control frames.
+	if frameType.fixedPayload() {
+		if length > 4 {
+			return fmt.Errorf("%w: %s payload must be 4 bytes, got %d", ErrPayloadTooLarge, frameType, length)
+		}
+		if length < 4 {
+			return fmt.Errorf("tunnel: %s payload must be 4 bytes, got %d", frameType, length)
+		}
+	}
+
+	return nil
 }
 
 // EncodeFrame is a convenience function that uses the default codec.

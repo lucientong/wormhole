@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	ioBufSize                  = 256 * 1024
+	tcpSocketBufSize           = 4 << 20
+	maxCtrlBatchFrames         = 16
+	maxDataBatchFrames         = 64
+	defaultSendChSize          = 512
+	defaultCtrlChSize          = 256
+	maxPooledFrameBufSize      = 256 * 1024
+	controlFrameEnqueueTimeout = 100 * time.Millisecond
 )
 
 // MuxConfig contains configuration for a multiplexer.
@@ -41,17 +53,18 @@ func DefaultMuxConfig() MuxConfig {
 	}
 }
 
-const controlFrameEnqueueTimeout = 100 * time.Millisecond
-
 // Mux is a multiplexer that manages multiple streams over a single connection.
 type Mux struct {
 	conn   net.Conn
+	br     *bufio.Reader
+	bw     *bufio.Writer
 	config MuxConfig
 	codec  *FrameCodec
 
-	// Stream management
-	streams      map[uint32]*Stream
-	streamLock   sync.RWMutex
+	// Stream management (lock-free read path via sync.Map)
+	streams      sync.Map
+	numStreams   atomic.Int64
+	streamIDMu   sync.Mutex
 	nextStreamID uint32
 	acceptCh     chan *Stream
 	isClient     bool
@@ -68,33 +81,33 @@ type Mux struct {
 	// why sharing one queue between them is a deadlock risk. CLOSE stays on
 	// sendCh (with DATA) because it must never overtake a stream's own
 	// still-queued data frames — see sendClose.
-	sendCh   chan *Frame // DATA and CLOSE frames, per-stream order matters
-	ctrlCh   chan *Frame // WINDOW_UPDATE/PING/PONG/HANDSHAKE/ERROR
-	sendLock sync.Mutex
+	sendCh            chan *Frame // DATA and CLOSE frames, per-stream order matters
+	ctrlCh            chan *Frame // WINDOW_UPDATE/PING/PONG/HANDSHAKE/ERROR
+	pendingHandshakes atomic.Int32
+	sendLock          sync.Mutex
 
 	// Keep-alive
 	pingID   uint32
-	lastPing time.Time
 	pingLock sync.Mutex
 	pongCh   chan uint32
 
-	// dataBufPool recycles the payload buffers sendData copies outgoing
-	// writes into, replacing a fresh make+copy per Stream.Write
-	// call with pool reuse on the hot data path. Buffers are always
-	// DefaultFramePayloadSize (the cap that stream.go's Write ever
-	// requests); sendData falls back to a plain make for anything larger,
-	// which should not happen in practice.
+	// Pre-allocated header scratch buffers avoid heap-escaping a 10-byte
+	// header slice on every frame encode/decode. sendHeader is protected by
+	// sendLock; recvHeader is exclusively owned by recvLoop.
+	sendHeader [FrameHeaderSize]byte
+	recvHeader [FrameHeaderSize]byte
+
+	// Buffer & frame pools for zero-alloc send and zero-copy pooled recv.
+	bufPoolSize int
 	dataBufPool sync.Pool
+	recvBufPool sync.Pool
+	framePool   sync.Pool
 
 	// Shutdown
 	shutdownOnce sync.Once
 
-	// ctrlFrameDrops counts WINDOW_UPDATE/PONG frames silently dropped
-	// because ctrlCh was still full after controlFrameEnqueueTimeout (see
-	// sendWindowUpdate/sendPong). It should stay at zero in healthy
-	// operation; a nonzero and climbing value means the peer's sendLoop
-	// is chronically behind, which callers can surface via CtrlFrameDrops
-	// for alerting rather than this going unnoticed (R80-04).
+	// ctrlFrameDrops counts control frames dropped because ctrlCh stayed full
+	// past controlFrameEnqueueTimeout.
 	ctrlFrameDrops uint64
 }
 
@@ -115,27 +128,85 @@ func Client(conn net.Conn, config MuxConfig) (*Mux, error) {
 	return newMux(conn, config, true)
 }
 
+// sanitizeMuxConfig fills in defaults for zero or negative config values.
+func sanitizeMuxConfig(config MuxConfig) MuxConfig {
+	def := DefaultMuxConfig()
+	if config.AcceptBacklog <= 0 {
+		config.AcceptBacklog = def.AcceptBacklog
+	}
+	if config.KeepAliveInterval < 0 {
+		config.KeepAliveInterval = 0
+	}
+	if config.KeepAliveTimeout < 0 {
+		config.KeepAliveTimeout = 0
+	}
+	if config.MaxFrameSize == 0 {
+		config.MaxFrameSize = def.MaxFrameSize
+	} else if config.MaxFrameSize > MaxFramePayloadSize {
+		config.MaxFrameSize = MaxFramePayloadSize
+	}
+	if config.StreamConfig.WindowSize == 0 {
+		config.StreamConfig.WindowSize = def.StreamConfig.WindowSize
+	}
+	if config.StreamConfig.MaxWindowSize == 0 {
+		config.StreamConfig.MaxWindowSize = def.StreamConfig.MaxWindowSize
+	}
+	if config.StreamConfig.MaxWindowSize < config.StreamConfig.WindowSize {
+		config.StreamConfig.MaxWindowSize = config.StreamConfig.WindowSize
+	}
+	if config.StreamConfig.ReadBufferSize <= 0 {
+		config.StreamConfig.ReadBufferSize = def.StreamConfig.ReadBufferSize
+	}
+	return config
+}
+
 // newMux creates a new multiplexer.
 func newMux(conn net.Conn, config MuxConfig, isClient bool) (*Mux, error) {
 	if conn == nil {
 		return nil, errors.New("conn cannot be nil")
 	}
 
+	config = sanitizeMuxConfig(config)
+
+	// Best-effort TCP socket tuning.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(tcpSocketBufSize)
+		_ = tc.SetWriteBuffer(tcpSocketBufSize)
+	}
+
+	bufPoolSize := int(config.MaxFrameSize)
+	if bufPoolSize < DefaultFramePayloadSize {
+		bufPoolSize = DefaultFramePayloadSize
+	}
+	if bufPoolSize > maxPooledFrameBufSize {
+		bufPoolSize = maxPooledFrameBufSize
+	}
+
 	m := &Mux{
-		conn:     conn,
-		config:   config,
-		codec:    NewFrameCodec(WithMaxPayloadSize(config.MaxFrameSize)),
-		streams:  make(map[uint32]*Stream),
-		acceptCh: make(chan *Stream, config.AcceptBacklog),
-		isClient: isClient,
-		closeCh:  make(chan struct{}),
-		sendCh:   make(chan *Frame, 64),
-		ctrlCh:   make(chan *Frame, 64),
-		pongCh:   make(chan uint32, 4),
+		conn:        conn,
+		br:          bufio.NewReaderSize(conn, ioBufSize),
+		bw:          bufio.NewWriterSize(conn, ioBufSize),
+		config:      config,
+		codec:       NewFrameCodec(WithMaxPayloadSize(config.MaxFrameSize)),
+		acceptCh:    make(chan *Stream, config.AcceptBacklog),
+		isClient:    isClient,
+		closeCh:     make(chan struct{}),
+		sendCh:      make(chan *Frame, defaultSendChSize),
+		ctrlCh:      make(chan *Frame, defaultCtrlChSize),
+		pongCh:      make(chan uint32, 4),
+		bufPoolSize: bufPoolSize,
 	}
 	m.dataBufPool.New = func() any {
-		buf := make([]byte, DefaultFramePayloadSize)
+		buf := make([]byte, bufPoolSize)
 		return &buf
+	}
+	m.recvBufPool.New = func() any {
+		buf := make([]byte, bufPoolSize)
+		return &buf
+	}
+	m.framePool.New = func() any {
+		return &Frame{}
 	}
 
 	// Stream IDs: client uses odd, server uses even
@@ -183,6 +254,29 @@ func (m *Mux) OpenStream() (*Stream, error) {
 	return m.OpenStreamContext(context.Background())
 }
 
+// nextStreamIDLocked returns the next stream ID while skipping reserved ID 0
+// on uint32 wraparound. Caller must hold m.streamIDMu.
+func (m *Mux) nextStreamIDLocked() uint32 {
+	id := m.nextStreamID
+	if id == 0 {
+		if m.isClient {
+			id = 1
+		} else {
+			id = 2
+		}
+	}
+	next := id + 2
+	if next == 0 {
+		if m.isClient {
+			next = 1
+		} else {
+			next = 2
+		}
+	}
+	m.nextStreamID = next
+	return id
+}
+
 // OpenStreamContext opens a new stream with context.
 func (m *Mux) OpenStreamContext(ctx context.Context) (*Stream, error) {
 	if m.IsClosed() {
@@ -197,14 +291,15 @@ func (m *Mux) OpenStreamContext(ctx context.Context) (*Stream, error) {
 	}
 
 	// Allocate stream ID
-	m.streamLock.Lock()
-	id := m.nextStreamID
-	m.nextStreamID += 2 // Skip by 2 to maintain odd/even
+	m.streamIDMu.Lock()
+	id := m.nextStreamIDLocked()
+	m.streamIDMu.Unlock()
 
-	// Create stream
+	// Create and register stream
 	stream := newStream(id, m.config.StreamConfig, m)
-	m.streams[id] = stream
-	m.streamLock.Unlock()
+	if _, loaded := m.streams.LoadOrStore(id, stream); !loaded {
+		m.numStreams.Add(1)
+	}
 
 	// Send handshake frame to notify remote
 	if err := m.sendHandshake(id); err != nil {
@@ -217,9 +312,7 @@ func (m *Mux) OpenStreamContext(ctx context.Context) (*Stream, error) {
 
 // NumStreams returns the number of active streams.
 func (m *Mux) NumStreams() int {
-	m.streamLock.RLock()
-	defer m.streamLock.RUnlock()
-	return len(m.streams)
+	return int(m.numStreams.Load())
 }
 
 // Close closes the multiplexer and all streams.
@@ -243,16 +336,17 @@ func (m *Mux) closeWithError(err error) error {
 
 		close(m.closeCh)
 
-		// Copy streams list to avoid holding lock while closing
-		m.streamLock.Lock()
-		streams := make([]*Stream, 0, len(m.streams))
-		for _, stream := range m.streams {
-			streams = append(streams, stream)
-		}
-		m.streams = make(map[uint32]*Stream)
-		m.streamLock.Unlock()
+		// Collect and delete all streams before closing them.
+		var streams []*Stream
+		m.streams.Range(func(k, v any) bool {
+			if s, ok := v.(*Stream); ok && s != nil {
+				streams = append(streams, s)
+			}
+			m.streams.Delete(k)
+			return true
+		})
+		m.numStreams.Store(0)
 
-		// Close all streams (without holding streamLock)
 		for _, stream := range streams {
 			stream.forceClose()
 		}
@@ -302,7 +396,7 @@ func (m *Mux) recvLoop() {
 	defer func() { _ = m.closeWithError(nil) }()
 
 	for {
-		frame, err := m.codec.Decode(m.conn)
+		frame, err := m.codec.decodePooled(m.br, &m.recvHeader, &m.framePool, &m.recvBufPool, m.bufPoolSize)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 				return
@@ -314,7 +408,20 @@ func (m *Mux) recvLoop() {
 			return
 		}
 
-		if err := m.handleFrame(frame); err != nil {
+		err = m.handleFrame(frame)
+		// If handleData did not transfer ownership to a stream, return the
+		// pooled payload buffer now. Always return the pooled Frame struct.
+		if frame.pooledBuf != nil {
+			m.putRecvBuf(frame.pooledBuf)
+			frame.pooledBuf = nil
+		}
+		if frame.pooledFrame {
+			frame.Payload = nil
+			frame.pooledFrame = false
+			m.framePool.Put(frame)
+		}
+
+		if err != nil {
 			if m.IsClosed() {
 				return
 			}
@@ -349,11 +456,21 @@ func (m *Mux) handleFrame(f *Frame) error {
 // handleData handles a data frame.
 func (m *Mux) handleData(f *Frame) error {
 	stream := m.getStream(f.StreamID)
-	if stream == nil {
-		// Stream not found, ignore
+	if stream == nil || len(f.Payload) == 0 {
 		return nil
 	}
-	return stream.receiveData(f.Payload)
+	err := stream.receiveDataOwned(f.Payload, f.pooledBuf)
+	if err == nil {
+		// Ownership of pooledBuf transferred to stream.
+		f.pooledBuf = nil
+		return nil
+	}
+	if errors.Is(err, ErrStreamClosed) {
+		// Late DATA frame on a locally-closed stream: drop gracefully instead
+		// of tearing down the entire mux. recvLoop returns f.pooledBuf.
+		return nil
+	}
+	return err
 }
 
 // handleWindowUpdate handles a window update frame.
@@ -412,16 +529,24 @@ func (m *Mux) handleClose(f *Frame) error {
 
 // handleHandshake handles a handshake frame (new stream request).
 func (m *Mux) handleHandshake(f *Frame) error {
+	if f.StreamID == 0 {
+		return fmt.Errorf("%w: stream ID 0 is reserved", ErrInvalidStreamID)
+	}
+	// Client opens odd IDs, server opens even IDs.
+	if m.isClient && f.StreamID%2 != 0 {
+		return fmt.Errorf("%w: client received odd stream ID %d", ErrInvalidStreamID, f.StreamID)
+	}
+	if !m.isClient && f.StreamID%2 == 0 {
+		return fmt.Errorf("%w: server received even stream ID %d", ErrInvalidStreamID, f.StreamID)
+	}
+
 	// Create new stream for the remote's request
 	stream := newStream(f.StreamID, m.config.StreamConfig, m)
 
-	m.streamLock.Lock()
-	if _, exists := m.streams[f.StreamID]; exists {
-		m.streamLock.Unlock()
+	if _, loaded := m.streams.LoadOrStore(f.StreamID, stream); loaded {
 		return ErrStreamAlreadyExist
 	}
-	m.streams[f.StreamID] = stream
-	m.streamLock.Unlock()
+	m.numStreams.Add(1)
 
 	// Put in accept queue
 	select {
@@ -451,87 +576,200 @@ func (m *Mux) handleError(f *Frame) error {
 	return nil
 }
 
-// sendLoop handles outgoing frames.
+// sendLoop handles outgoing frames with batch coalescing over m.bw.
 //
-// Control frames (ctrlCh) are always drained ahead of data frames
-// (sendCh): a WINDOW_UPDATE that unblocks the peer's flow control, or a
-// PONG that answers a keep-alive PING, must never sit queued behind a
-// backlog of bulk DATA frames. Without this priority, a connection
-// saturated with data in both directions could deadlock — this side's
-// recvLoop calls sendPong synchronously from handlePing, and if that send
-// blocked on a full shared queue, recvLoop would stop draining the
-// socket, which stalls the peer's writes via TCP backpressure, which
-// stalls the peer's own recvLoop the same way, and so on. Giving control
-// frames their own queue (checked first, and never so backlogged that
-// sendPong/sendWindowUpdate block for long) keeps recvLoop always able to
-// make progress regardless of how much data is queued.
+// Control frames (ctrlCh) are prioritized ahead of data frames (sendCh),
+// capped at maxCtrlBatchFrames consecutive control frames per batch so a
+// flood of PINGs cannot starve bulk data frames.
 func (m *Mux) sendLoop() {
 	for {
-		// Opportunistically drain any already-queued control frames
-		// before considering data frames, so a control frame enqueued
-		// while sendCh was being serviced doesn't wait behind it.
-		select {
-		case frame := <-m.ctrlCh:
-			if err := m.writeFrame(frame); err != nil {
-				if !m.IsClosed() {
-					_ = m.closeWithError(fmt.Errorf("write frame: %w", err))
-				}
-				return
-			}
-			continue
-		default:
+		first, firstWasCtrl := m.nextOutboundFrame()
+		if first == nil {
+			return
 		}
 
-		select {
-		case frame := <-m.ctrlCh:
-			if err := m.writeFrame(frame); err != nil {
-				if !m.IsClosed() {
-					_ = m.closeWithError(fmt.Errorf("write frame: %w", err))
-				}
-				return
+		m.sendLock.Lock()
+		var err error
+		ctrlCount := 0
+		if firstWasCtrl {
+			err = m.encodeAndRelease(first)
+			ctrlCount = 1
+		}
+		// Always drain ctrlCh before emitting a DATA/CLOSE frame dequeued from
+		// sendCh so DATA can never overtake a stream's HANDSHAKE. Cap control
+		// frames at maxCtrlBatchFrames unless a HANDSHAKE is queued, preventing
+		// PING-flood starvation while preserving strict open-before-data order.
+		for err == nil && (ctrlCount < maxCtrlBatchFrames || m.pendingHandshakes.Load() > 0) {
+			select {
+			case f := <-m.ctrlCh:
+				err = m.encodeAndRelease(f)
+				ctrlCount++
+			default:
+				goto ctrlDrained
 			}
-		case frame := <-m.sendCh:
-			if err := m.writeFrame(frame); err != nil {
-				if !m.IsClosed() {
-					_ = m.closeWithError(fmt.Errorf("write frame: %w", err))
-				}
-				return
+		}
+	ctrlDrained:
+
+		if err == nil {
+			err = m.drainBatch(first, firstWasCtrl)
+		}
+
+		if err == nil {
+			err = m.bw.Flush()
+		}
+		m.sendLock.Unlock()
+
+		if err != nil {
+			if !m.IsClosed() {
+				_ = m.closeWithError(fmt.Errorf("write frame: %w", err))
 			}
-		case <-m.closeCh:
 			return
 		}
 	}
 }
 
-// writeFrame writes a frame to the connection. If the frame's payload was
-// borrowed from dataBufPool, it is returned to the pool once the
-// write completes (success or failure) — the wire encoder never retains a
-// reference to Payload past Encode returning, so reuse is always safe here.
-func (m *Mux) writeFrame(f *Frame) error {
-	m.sendLock.Lock()
-	err := m.codec.Encode(m.conn, f)
-	m.sendLock.Unlock()
+func (m *Mux) drainBatch(first *Frame, firstWasCtrl bool) error {
+	count := 0
+	if !firstWasCtrl {
+		if err := m.encodeAndRelease(first); err != nil {
+			return err
+		}
+		count++
+	}
+	for count < maxDataBatchFrames && m.bw.Buffered() < ioBufSize {
+		select {
+		case f := <-m.sendCh:
+			if err := m.encodeQueuedData(f); err != nil {
+				return err
+			}
+			count++
+		default:
+			return nil
+		}
+	}
+	return nil
+}
 
-	if f.pooledPayload {
-		m.putDataBuf(f.Payload)
+// The sender can open a new stream while an older batch is being drained.
+func (m *Mux) encodeQueuedData(data *Frame) error {
+	for m.pendingHandshakes.Load() > 0 {
+		select {
+		case f := <-m.ctrlCh:
+			if err := m.encodeAndRelease(f); err != nil {
+				m.releaseSendFrame(data)
+				return err
+			}
+		default:
+			return m.encodeAndRelease(data)
+		}
+	}
+	return m.encodeAndRelease(data)
+}
+
+func (m *Mux) nextOutboundFrame() (*Frame, bool) {
+	select {
+	case f := <-m.ctrlCh:
+		return f, true
+	default:
+	}
+	select {
+	case f := <-m.ctrlCh:
+		return f, true
+	case f := <-m.sendCh:
+		return f, false
+	case <-m.closeCh:
+		return nil, false
+	}
+}
+
+// encodeAndRelease encodes f into m.bw and returns any pooled send buffer and
+// Frame struct back to their pools. Caller must hold m.sendLock.
+func (m *Mux) encodeAndRelease(f *Frame) error {
+	isHandshake := f.Type == FrameHandshake
+	err := m.codec.encodeWithHeader(m.bw, f, &m.sendHeader)
+	m.releaseSendFrame(f)
+	if isHandshake {
+		m.pendingHandshakes.Add(-1)
 	}
 	return err
 }
 
-// getDataBuf returns a pooled buffer able to hold n bytes, or false if n
-// exceeds what the pool provides (the caller should make() its own).
-func (m *Mux) getDataBuf(n int) ([]byte, bool) {
-	if n > DefaultFramePayloadSize {
-		return nil, false
+// writeFrame writes a single frame to the connection and flushes immediately.
+// Safe to call concurrently with sendLoop (used by tests).
+func (m *Mux) writeFrame(f *Frame) error {
+	m.sendLock.Lock()
+	var err error
+	if m.bw != nil {
+		err = m.codec.encodeWithHeader(m.bw, f, &m.sendHeader)
+		if err == nil {
+			err = m.bw.Flush()
+		}
+	} else {
+		err = m.codec.encodeWithHeader(m.conn, f, &m.sendHeader)
 	}
-	bufPtr := m.dataBufPool.Get().(*[]byte)
-	return (*bufPtr)[:n], true
+	m.sendLock.Unlock()
+
+	m.releaseSendFrame(f)
+	return err
 }
 
-// putDataBuf returns a buffer obtained from getDataBuf back to the pool.
-func (m *Mux) putDataBuf(buf []byte) {
-	full := buf[:cap(buf)]
-	m.dataBufPool.Put(&full)
+// getFrame borrows a Frame struct from framePool when available.
+func (m *Mux) getFrame(frameType FrameType, streamID uint32, payload []byte, poolPtr *[]byte) *Frame {
+	var f *Frame
+	if m.framePool.New != nil {
+		f = m.framePool.Get().(*Frame)
+		f.pooledFrame = true
+	} else {
+		f = &Frame{}
+	}
+	f.Version = FrameVersion
+	f.Type = frameType
+	f.StreamID = streamID
+	f.Payload = payload
+	f.pooledBuf = poolPtr
+	return f
+}
+
+// releaseSendFrame returns a send-side frame's pooled buffer (to dataBufPool)
+// and pooled Frame struct (to framePool).
+func (m *Mux) releaseSendFrame(f *Frame) {
+	if f.pooledBuf != nil {
+		m.dataBufPool.Put(f.pooledBuf)
+		f.pooledBuf = nil
+	}
+	if f.pooledFrame {
+		f.Payload = nil
+		f.pooledFrame = false
+		m.framePool.Put(f)
+	}
+}
+
+// getDataBuf returns a pooled buffer able to hold n bytes, or (nil, nil) if n
+// exceeds the pool size or the pool is uninitialized.
+func (m *Mux) getDataBuf(n int) ([]byte, *[]byte) {
+	if m.bufPoolSize == 0 || n > m.bufPoolSize {
+		return nil, nil
+	}
+	bufPtr := m.dataBufPool.Get().(*[]byte)
+	return (*bufPtr)[:n], bufPtr
+}
+
+// getRecvBuf returns a pooled receive buffer able to hold n bytes, or
+// (nil, nil) if n exceeds the pool size or the pool is uninitialized.
+func (m *Mux) getRecvBuf(n int) ([]byte, *[]byte) {
+	if m.bufPoolSize == 0 || n > m.bufPoolSize {
+		return nil, nil
+	}
+	bufPtr := m.recvBufPool.Get().(*[]byte)
+	return (*bufPtr)[:n], bufPtr
+}
+
+// putRecvBuf returns a receive buffer obtained from getRecvBuf/decodePooled.
+func (m *Mux) putRecvBuf(bufPtr *[]byte) {
+	if bufPtr == nil || m.bufPoolSize == 0 {
+		return
+	}
+	m.recvBufPool.Put(bufPtr)
 }
 
 // keepAliveLoop sends periodic keep-alive pings and checks for pong responses.
@@ -542,7 +780,6 @@ func (m *Mux) keepAliveLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			// Send ping
 			if err := m.sendPing(); err != nil {
 				if !m.IsClosed() {
 					_ = m.closeWithError(fmt.Errorf("keep-alive failed: %w", err))
@@ -550,36 +787,12 @@ func (m *Mux) keepAliveLoop() {
 				return
 			}
 
-			// Wait for pong with timeout
 			if m.config.KeepAliveTimeout > 0 {
 				m.pingLock.Lock()
 				expectedID := m.pingID
 				m.pingLock.Unlock()
 
-				timeout := time.NewTimer(m.config.KeepAliveTimeout)
-				select {
-				case pongID := <-m.pongCh:
-					timeout.Stop()
-					if pongID != expectedID {
-						// Mismatched pong, but not fatal - could be delayed
-						// Drain any stale pongs
-						for {
-							select {
-							case <-m.pongCh:
-							default:
-								goto drained
-							}
-						}
-					drained:
-					}
-				case <-timeout.C:
-					// Pong timeout - connection is dead
-					if !m.IsClosed() {
-						_ = m.closeWithError(fmt.Errorf("keep-alive timeout: no pong received within %v", m.config.KeepAliveTimeout))
-					}
-					return
-				case <-m.closeCh:
-					timeout.Stop()
+				if !m.waitForPong(expectedID) {
 					return
 				}
 			}
@@ -589,189 +802,202 @@ func (m *Mux) keepAliveLoop() {
 	}
 }
 
-// sendData sends a data frame.
+// waitForPong waits until a pong matching expectedID arrives, the mux closes,
+// or KeepAliveTimeout elapses. Stale pongs are discarded while continuing to
+// wait on the original timer.
+func (m *Mux) waitForPong(expectedID uint32) bool {
+	timeout := time.NewTimer(m.config.KeepAliveTimeout)
+	defer timeout.Stop()
+
+	for {
+		select {
+		case pongID := <-m.pongCh:
+			if pongID == expectedID {
+				return true
+			}
+			// Stale pong from an earlier ping — keep waiting for expectedID.
+		case <-timeout.C:
+			if !m.IsClosed() {
+				_ = m.closeWithError(fmt.Errorf("keep-alive timeout: no pong received within %v", m.config.KeepAliveTimeout))
+			}
+			return false
+		case <-m.closeCh:
+			return false
+		}
+	}
+}
+
+// sendData sends a data frame using pooled buffer and pooled Frame struct.
 func (m *Mux) sendData(streamID uint32, data []byte) error {
 	if m.IsClosed() {
 		return ErrMuxClosed
 	}
 
-	// Copy the payload because the caller (e.g., io.CopyBuffer) may
-	// reuse the underlying buffer before the sendLoop writes the frame.
-	// The copy target comes from dataBufPool when possible,
-	// turning what was a make+copy on every Stream.Write call into a
-	// pool-reuse + copy; writeFrame returns the buffer once sent.
-	payload, pooled := m.getDataBuf(len(data))
-	if !pooled {
+	payload, poolPtr := m.getDataBuf(len(data))
+	if poolPtr == nil {
 		payload = make([]byte, len(data))
 	}
 	copy(payload, data)
 
-	frame := NewDataFrame(streamID, payload)
-	frame.pooledPayload = pooled
+	frame := m.getFrame(FrameData, streamID, payload, poolPtr)
 	select {
 	case m.sendCh <- frame:
 		return nil
 	case <-m.closeCh:
-		if pooled {
-			m.putDataBuf(payload)
-		}
+		m.releaseSendFrame(frame)
 		return m.getCloseErr()
 	}
 }
 
-// sendWindowUpdate sends a window update frame. Routed through ctrlCh (see
-// sendLoop) so it's never stuck behind a backlog of bulk DATA frames —
-// this is what actually unblocks the peer's Stream.WriteContext, so a
-// delay here directly delays the peer's throughput.
-func (m *Mux) sendWindowUpdate(streamID uint32, increment uint32) error {
+// enqueueCtrlFast tries to enqueue a control frame without allocating a timer,
+// falling back to a bounded wait with time.NewTimer (always stopped).
+// Returns (sent, closed).
+func (m *Mux) enqueueCtrlFast(frame *Frame) (sent bool, closed bool) {
+	select {
+	case m.ctrlCh <- frame:
+		return true, false
+	default:
+	}
+
+	timer := time.NewTimer(controlFrameEnqueueTimeout)
+	defer timer.Stop()
+
+	select {
+	case m.ctrlCh <- frame:
+		return true, false
+	case <-m.closeCh:
+		return false, true
+	case <-timer.C:
+		atomic.AddUint64(&m.ctrlFrameDrops, 1)
+		return false, false
+	}
+}
+
+// trySendWindowUpdate sends a window update frame and reports whether it was
+// actually enqueued so Stream can restore credits on transient ctrlCh saturation.
+func (m *Mux) trySendWindowUpdate(streamID uint32, increment uint32) (bool, error) {
 	if m.IsClosed() {
-		return ErrMuxClosed
+		return false, ErrMuxClosed
 	}
 
 	frame := NewWindowUpdateFrame(streamID, increment)
-	select {
-	case m.ctrlCh <- frame:
-		return nil
-	case <-m.closeCh:
-		return m.getCloseErr()
-	case <-time.After(controlFrameEnqueueTimeout):
-		atomic.AddUint64(&m.ctrlFrameDrops, 1)
-		return nil
+	sent, closed := m.enqueueCtrlFast(frame)
+	if closed {
+		return false, m.getCloseErr()
 	}
+	return sent, nil
 }
 
-// sendClose sends a close frame.
-//
-// This intentionally goes on sendCh, not ctrlCh: CLOSE marks the end of a
-// stream's data, so it must be delivered after every DATA frame already
-// queued for that stream. Sending it on the prioritized ctrlCh would let it
-// overtake still-buffered DATA frames and the peer would see EOF before all
-// bytes arrived.
-func (m *Mux) sendClose(streamID uint32) error { //nolint:unparam // error return reserved for future use
+// sendWindowUpdate sends a window update frame. Routed through ctrlCh so it's
+// never stuck behind bulk DATA frames.
+func (m *Mux) sendWindowUpdate(streamID uint32, increment uint32) error {
+	_, err := m.trySendWindowUpdate(streamID, increment)
+	return err
+}
+
+// sendClose sends a close frame on sendCh so it preserves ordering behind any
+// DATA frames already queued for this stream.
+func (m *Mux) sendClose(streamID uint32) error {
 	if m.IsClosed() {
 		return nil
 	}
 
 	frame := NewCloseFrame(streamID)
-	// Use non-blocking send to avoid deadlock during shutdown
 	select {
 	case m.sendCh <- frame:
 		return nil
 	case <-m.closeCh:
 		return nil
 	default:
-		// Channel full, try with timeout
-		select {
-		case m.sendCh <- frame:
-			return nil
-		case <-m.closeCh:
-			return nil
-		case <-time.After(controlFrameEnqueueTimeout):
-			return nil
-		}
+	}
+
+	timer := time.NewTimer(controlFrameEnqueueTimeout)
+	defer timer.Stop()
+
+	select {
+	case m.sendCh <- frame:
+		return nil
+	case <-m.closeCh:
+		return nil
+	case <-timer.C:
+		return nil
 	}
 }
 
-// sendHandshake sends a handshake frame. Bounded by controlFrameEnqueueTimeout
-// like sendPong/sendWindowUpdate (see their doc comments) — OpenStream
-// callers should see a clear timeout error rather than hang forever behind
-// a chronically full ctrlCh.
+// sendHandshake sends a handshake frame bounded by controlFrameEnqueueTimeout.
 func (m *Mux) sendHandshake(streamID uint32) error {
 	if m.IsClosed() {
 		return ErrMuxClosed
 	}
 
+	m.pendingHandshakes.Add(1)
 	frame := NewFrame(FrameHandshake, streamID, nil)
-	select {
-	case m.ctrlCh <- frame:
-		return nil
-	case <-m.closeCh:
+	sent, closed := m.enqueueCtrlFast(frame)
+	if !sent {
+		m.pendingHandshakes.Add(-1)
+	}
+	if closed {
 		return m.getCloseErr()
-	case <-time.After(controlFrameEnqueueTimeout):
-		atomic.AddUint64(&m.ctrlFrameDrops, 1)
+	}
+	if !sent {
 		return fmt.Errorf("mux: timed out enqueuing handshake frame")
 	}
+	return nil
 }
 
-// sendPing sends a ping frame. Bounded like sendHandshake — keepAliveLoop
-// should treat a chronically full ctrlCh as a failed ping (and eventually
-// reconnect) rather than blocking its own tick loop indefinitely.
+// sendPing sends a ping frame bounded by controlFrameEnqueueTimeout.
 func (m *Mux) sendPing() error {
 	m.pingLock.Lock()
 	m.pingID++
 	pingID := m.pingID
-	m.lastPing = time.Now()
 	m.pingLock.Unlock()
 
 	frame := NewPingFrame(pingID)
-	select {
-	case m.ctrlCh <- frame:
-		return nil
-	case <-m.closeCh:
+	sent, closed := m.enqueueCtrlFast(frame)
+	if closed {
 		return m.getCloseErr()
-	case <-time.After(controlFrameEnqueueTimeout):
-		atomic.AddUint64(&m.ctrlFrameDrops, 1)
+	}
+	if !sent {
 		return fmt.Errorf("mux: timed out enqueuing ping frame")
 	}
+	return nil
 }
 
-// sendPong sends a pong (ping response) frame. This is called
-// synchronously from recvLoop's handlePing, so it's routed through ctrlCh
-// (small, kept well-drained by sendLoop's priority) rather than sendCh —
-// see sendLoop's doc comment for why a shared queue here is a deadlock
-// risk: if this blocked, recvLoop would stop draining the socket.
+// sendPong sends a pong (ping response) frame bounded by
+// controlFrameEnqueueTimeout so recvLoop never stalls indefinitely.
 func (m *Mux) sendPong(pingID uint32) error {
 	if m.IsClosed() {
 		return nil
 	}
 
 	frame := NewPongFrame(pingID)
-	select {
-	case m.ctrlCh <- frame:
-		return nil
-	case <-m.closeCh:
-		return nil
-	case <-time.After(controlFrameEnqueueTimeout):
-		atomic.AddUint64(&m.ctrlFrameDrops, 1)
-		return nil
-	}
+	m.enqueueCtrlFast(frame)
+	return nil
 }
 
-// sendError sends an error frame. Like sendPong, this can be called
-// synchronously from recvLoop's handleFrame (see handleHandshake's
-// accept-queue-full rejection), so it's bounded by
-// controlFrameEnqueueTimeout rather than a bare blocking send — otherwise
-// a chronically full ctrlCh (e.g. a slow-reading peer backing up sendLoop's
-// writeFrame) would stop recvLoop from draining the socket at all,
-// starving every other stream on this connection, not just the one this
-// error is about.
+// sendError sends an error frame bounded by controlFrameEnqueueTimeout.
 func (m *Mux) sendError(streamID uint32, code uint32, message string) error {
 	if m.IsClosed() {
 		return nil
 	}
 
 	frame := NewErrorFrame(streamID, code, message)
-	select {
-	case m.ctrlCh <- frame:
-		return nil
-	case <-m.closeCh:
-		return nil
-	case <-time.After(controlFrameEnqueueTimeout):
-		atomic.AddUint64(&m.ctrlFrameDrops, 1)
-		return nil
-	}
+	m.enqueueCtrlFast(frame)
+	return nil
 }
 
 // getStream returns the stream with the given ID.
 func (m *Mux) getStream(id uint32) *Stream {
-	m.streamLock.RLock()
-	defer m.streamLock.RUnlock()
-	return m.streams[id]
+	v, ok := m.streams.Load(id)
+	if !ok || v == nil {
+		return nil
+	}
+	return v.(*Stream)
 }
 
 // removeStream removes a stream from the multiplexer.
 func (m *Mux) removeStream(id uint32) {
-	m.streamLock.Lock()
-	delete(m.streams, id)
-	m.streamLock.Unlock()
+	if _, loaded := m.streams.LoadAndDelete(id); loaded {
+		m.numStreams.Add(-1)
+	}
 }

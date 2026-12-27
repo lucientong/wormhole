@@ -32,6 +32,8 @@ func DefaultHolePunchConfig() HolePunchConfig {
 // HolePuncher performs UDP hole punching between two peers.
 type HolePuncher struct {
 	config HolePunchConfig
+	// mu guards cipher against concurrent SetCipher / Punch calls.
+	mu sync.RWMutex
 	// cipher is the optional session cipher for authenticated probes.
 	// When set, probes include an HMAC tag for peer authentication.
 	cipher *SessionCipher
@@ -44,7 +46,16 @@ func NewHolePuncher(config HolePunchConfig) *HolePuncher {
 
 // SetCipher sets the session cipher for authenticated hole punching.
 func (h *HolePuncher) SetCipher(c *SessionCipher) {
+	h.mu.Lock()
 	h.cipher = c
+	h.mu.Unlock()
+}
+
+func (h *HolePuncher) getCipher() *SessionCipher {
+	h.mu.RLock()
+	c := h.cipher
+	h.mu.RUnlock()
+	return c
 }
 
 // punchMagic is the 4-byte magic prefix for hole punch packets.
@@ -130,9 +141,10 @@ func (h *HolePuncher) sendProbes(ctx context.Context, conn net.PacketConn, peers
 	baseProbe = append(baseProbe, probePayload...)
 
 	// If cipher is set, append HMAC tag for authenticated probes.
+	cipher := h.getCipher()
 	probe := baseProbe
-	if h.cipher != nil {
-		tag := h.cipher.SignProbe(baseProbe)
+	if cipher != nil {
+		tag := cipher.SignProbe(baseProbe)
 		probe = make([]byte, 0, len(baseProbe)+len(tag))
 		probe = append(probe, baseProbe...)
 		probe = append(probe, tag...)
@@ -166,6 +178,7 @@ func (h *HolePuncher) receiveProbe(ctx context.Context, conn net.PacketConn) *ne
 	buf := make([]byte, 256)
 	// hmacTagLen is the HMAC-SHA256 tag length (32 bytes).
 	const hmacTagLen = 32
+	cipher := h.getCipher()
 
 	for {
 		select {
@@ -190,7 +203,7 @@ func (h *HolePuncher) receiveProbe(ctx context.Context, conn net.PacketConn) *ne
 		}
 
 		// If cipher is set, verify HMAC authentication on the probe.
-		if h.cipher != nil {
+		if cipher != nil {
 			// Authenticated probe format: [magic + payload][HMAC-SHA256 tag].
 			// Minimum length: magic (4) + "probe" (5) + tag (32) = 41.
 			baseLen := n - hmacTagLen
@@ -200,7 +213,7 @@ func (h *HolePuncher) receiveProbe(ctx context.Context, conn net.PacketConn) *ne
 			}
 			payload := buf[:baseLen]
 			tag := buf[baseLen:n]
-			if !h.cipher.VerifyProbe(payload, tag) {
+			if !cipher.VerifyProbe(payload, tag) {
 				log.Debug().Msg("Probe HMAC verification failed, ignoring")
 				continue
 			}
@@ -218,8 +231,8 @@ func (h *HolePuncher) receiveProbe(ctx context.Context, conn net.PacketConn) *ne
 		baseAck = append(baseAck, ackPayload...)
 
 		ack := baseAck
-		if h.cipher != nil {
-			tag := h.cipher.SignProbe(baseAck)
+		if cipher != nil {
+			tag := cipher.SignProbe(baseAck)
 			ack = make([]byte, 0, len(baseAck)+len(tag))
 			ack = append(ack, baseAck...)
 			ack = append(ack, tag...)

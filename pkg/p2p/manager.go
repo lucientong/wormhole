@@ -92,25 +92,35 @@ func (m *Manager) Init(ctx context.Context) error {
 		discoverCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
-		m.natInfo, m.natErr = m.stunClient.Discover(discoverCtx)
-		if m.natErr != nil {
-			log.Warn().Err(m.natErr).Msg("NAT discovery failed, P2P will not be available")
+		info, err := m.stunClient.Discover(discoverCtx)
+		m.mu.Lock()
+		m.natInfo = info
+		m.natErr = err
+		m.mu.Unlock()
+		if err != nil {
+			log.Warn().Err(err).Msg("NAT discovery failed, P2P will not be available")
 			return
 		}
 
 		log.Info().
-			Str("nat_type", m.natInfo.Type.String()).
-			Str("public_addr", m.natInfo.PublicAddr.String()).
-			Bool("traversable", m.natInfo.Type.IsTraversable()).
+			Str("nat_type", info.Type.String()).
+			Str("public_addr", info.PublicAddr.String()).
+			Bool("traversable", info.Type.IsTraversable()).
 			Msg("NAT discovery complete")
 	})
 
-	return m.natErr
+	m.mu.RLock()
+	err := m.natErr
+	m.mu.RUnlock()
+	return err
 }
 
 // NATInfo returns the discovered NAT info, or nil if not yet discovered.
 func (m *Manager) NATInfo() *NATInfo {
-	return m.natInfo
+	m.mu.RLock()
+	info := m.natInfo
+	m.mu.RUnlock()
+	return info
 }
 
 // Mode returns the current connection mode.
@@ -122,10 +132,16 @@ func (m *Manager) Mode() ConnectionMode {
 
 // IsEnabled returns whether P2P is enabled and NAT is traversable.
 func (m *Manager) IsEnabled() bool {
-	if !m.config.Enabled || m.natInfo == nil {
+	if !m.config.Enabled {
 		return false
 	}
-	return m.natInfo.Type.IsTraversable()
+	m.mu.RLock()
+	info := m.natInfo
+	m.mu.RUnlock()
+	if info == nil {
+		return false
+	}
+	return info.Type.IsTraversable()
 }
 
 // AttemptP2P tries to establish a P2P connection with a peer.
@@ -138,16 +154,17 @@ func (m *Manager) AttemptP2P(ctx context.Context, peerEndpoint Endpoint, cipher 
 // AttemptP2PWithCandidates tries to establish a P2P connection with a peer,
 // including any predicted candidate endpoints in the hole-punch probe set.
 func (m *Manager) AttemptP2PWithCandidates(ctx context.Context, peerEndpoint Endpoint, candidateEndpoints []Endpoint, cipher *SessionCipher) (net.PacketConn, *net.UDPAddr, error) {
-	if !m.IsEnabled() {
-		if m.natInfo == nil {
+	natInfo := m.NATInfo()
+	if !m.config.Enabled || natInfo == nil || !natInfo.Type.IsTraversable() {
+		if natInfo == nil {
 			return nil, nil, fmt.Errorf("P2P not available (NAT discovery not completed)")
 		}
-		return nil, nil, fmt.Errorf("P2P not available (NAT type: %s)", m.natInfo.Type)
+		return nil, nil, fmt.Errorf("P2P not available (NAT type: %s)", natInfo.Type)
 	}
 
 	log.Info().
 		Str("peer", peerEndpoint.String()).
-		Str("nat_type", m.natInfo.Type.String()).
+		Str("nat_type", natInfo.Type.String()).
 		Int("candidates", len(candidateEndpoints)).
 		Msg("Attempting P2P connection")
 
