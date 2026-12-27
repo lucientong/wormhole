@@ -11,7 +11,10 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": "http://localhost:4040",
+      "/api": {
+        target: "http://localhost:4040",
+        ws: true,
+      },
     },
   },
 });

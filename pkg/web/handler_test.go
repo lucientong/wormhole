@@ -13,6 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFallbackIndex(t *testing.T) {
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	require.True(t, serveFile(w, req, fallbackFS{}, "/"))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "Wormhole Inspector")
+	require.NotContains(t, w.Body.String(), ".innerHTML")
+	require.Contains(t, w.Body.String(), "field.textContent")
+}
+
 func TestFS(t *testing.T) {
 	fsys := FS()
 	require.NotNil(t, fsys)

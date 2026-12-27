@@ -76,48 +76,136 @@ func (s *Storage) Update(r *Record) {
 
 // List returns records with pagination (newest first).
 func (s *Storage) List(limit, offset int) []*Record {
+	return s.ListFiltered(limit, offset, nil)
+}
+
+// ListFiltered returns records matching filter with pagination (newest first).
+func (s *Storage) ListFiltered(limit, offset int, filter func(*Record) bool) []*Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if s.count == 0 {
 		return nil
 	}
-
-	// Calculate start and end positions (reading backwards from newest).
-	start := (s.head - 1 + s.capacity) % s.capacity
-
-	// Skip offset records.
-	if offset >= s.count {
-		return nil
+	if offset < 0 {
+		offset = 0
 	}
-
-	// Adjust start for offset.
-	start = (start - offset + s.capacity) % s.capacity
-
-	// Calculate how many records to return.
-	remaining := s.count - offset
-	if limit <= 0 || limit > remaining {
-		limit = remaining
+	if limit < 0 {
+		limit = 0
 	}
-
-	result := make([]*Record, 0, limit)
-	pos := start
-	for i := 0; i < limit; i++ {
-		if s.records[pos] != nil {
-			result = append(result, s.records[pos])
+	if filter == nil {
+		if offset >= s.count {
+			return nil
 		}
-		pos = (pos - 1 + s.capacity) % s.capacity
+		remaining := s.count - offset
+		if limit == 0 || limit > remaining {
+			limit = remaining
+		}
+		result := make([]*Record, 0, limit)
+		pos := (s.head - 1 + s.capacity - offset) % s.capacity
+		for i := 0; i < limit; i++ {
+			if s.records[pos] != nil {
+				result = append(result, s.records[pos])
+			}
+			pos = (pos - 1 + s.capacity) % s.capacity
+		}
+		return result
 	}
 
+	return s.filteredRecords(limit, offset, filter)
+}
+
+func (s *Storage) filteredRecords(limit, offset int, filter func(*Record) bool) []*Record {
+	capHint := s.count
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	result := make([]*Record, 0, capHint)
+	pos := (s.head - 1 + s.capacity) % s.capacity
+	skipped := 0
+	for i := 0; i < s.count; i++ {
+		r := s.records[pos]
+		pos = (pos - 1 + s.capacity) % s.capacity
+		if r == nil || !filter(r) {
+			continue
+		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		result = append(result, r)
+		if limit > 0 && len(result) >= limit {
+			break
+		}
+	}
 	return result
 }
 
-// ListSummaries returns record summaries with pagination (newest first).
+// ListSummaries returns record summaries with pagination (newest first)
+// without allocating an intermediate []*Record slice.
 func (s *Storage) ListSummaries(limit, offset int) []*RecordSummary {
-	records := s.List(limit, offset)
-	summaries := make([]*RecordSummary, len(records))
-	for i, r := range records {
-		summaries[i] = r.Summary()
+	return s.ListSummariesFiltered(limit, offset, nil)
+}
+
+// ListSummariesFiltered returns record summaries matching filter with pagination
+// (newest first) without allocating an intermediate []*Record slice.
+func (s *Storage) ListSummariesFiltered(limit, offset int, filter func(*Record) bool) []*RecordSummary {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.count == 0 {
+		return []*RecordSummary{}
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	if filter == nil {
+		if offset >= s.count {
+			return []*RecordSummary{}
+		}
+		remaining := s.count - offset
+		if limit == 0 || limit > remaining {
+			limit = remaining
+		}
+		summaries := make([]*RecordSummary, 0, limit)
+		pos := (s.head - 1 + s.capacity - offset) % s.capacity
+		for i := 0; i < limit; i++ {
+			if s.records[pos] != nil {
+				summaries = append(summaries, s.records[pos].Summary())
+			}
+			pos = (pos - 1 + s.capacity) % s.capacity
+		}
+		return summaries
+	}
+
+	return s.filteredSummaries(limit, offset, filter)
+}
+
+func (s *Storage) filteredSummaries(limit, offset int, filter func(*Record) bool) []*RecordSummary {
+	capHint := s.count
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	summaries := make([]*RecordSummary, 0, capHint)
+	pos := (s.head - 1 + s.capacity) % s.capacity
+	skipped := 0
+	for i := 0; i < s.count; i++ {
+		r := s.records[pos]
+		pos = (pos - 1 + s.capacity) % s.capacity
+		if r == nil || !filter(r) {
+			continue
+		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		summaries = append(summaries, r.Summary())
+		if limit > 0 && len(summaries) >= limit {
+			break
+		}
 	}
 	return summaries
 }

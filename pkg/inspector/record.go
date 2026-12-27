@@ -15,13 +15,17 @@ import (
 // traffic must never be persisted or shown in the local dashboard/API in
 // the clear.
 var sensitiveHeaders = map[string]struct{}{
-	"authorization":       {},
-	"proxy-authorization": {},
-	"cookie":              {},
-	"set-cookie":          {},
-	"x-api-key":           {},
-	"x-auth-token":        {},
-	"x-csrf-token":        {},
+	"authorization":        {},
+	"proxy-authorization":  {},
+	"cookie":               {},
+	"set-cookie":           {},
+	"x-api-key":            {},
+	"x-auth-token":         {},
+	"x-csrf-token":         {},
+	"x-access-token":       {},
+	"x-amz-security-token": {},
+	"private-token":        {},
+	"x-webhook-secret":     {},
 }
 
 // redactedHeaderValue replaces the value of any sensitive header.
@@ -123,20 +127,28 @@ func NewRecord(id string, req *http.Request) *Record {
 
 // SetRequestBody sets the request body on the record.
 func (r *Record) SetRequestBody(body []byte, maxSize int64) {
-	if int64(len(body)) > maxSize {
+	r.setRequestBodyWithSize(body, int64(len(body)), maxSize)
+}
+
+func (r *Record) setRequestBodyWithSize(body []byte, totalSize, maxSize int64) {
+	if maxSize >= 0 && int64(len(body)) > maxSize {
 		r.Body = string(body[:maxSize])
 	} else {
 		r.Body = string(body)
 	}
-	r.BodySize = int64(len(body))
+	r.BodySize = totalSize
 }
 
 // SetResponse sets the response data on the record.
 func (r *Record) SetResponse(resp *http.Response, body []byte, maxSize int64) {
+	r.setResponseWithSize(resp, body, int64(len(body)), maxSize)
+}
+
+func (r *Record) setResponseWithSize(resp *http.Response, body []byte, totalSize, maxSize int64) {
 	headers := captureHeaders(resp.Header)
 
 	var respBody string
-	if int64(len(body)) > maxSize {
+	if maxSize >= 0 && int64(len(body)) > maxSize {
 		respBody = string(body[:maxSize])
 	} else {
 		respBody = string(body)
@@ -147,7 +159,7 @@ func (r *Record) SetResponse(resp *http.Response, body []byte, maxSize int64) {
 		StatusText: resp.Status,
 		Headers:    headers,
 		Body:       respBody,
-		BodySize:   int64(len(body)),
+		BodySize:   totalSize,
 	}
 	r.Status = resp.StatusCode
 }

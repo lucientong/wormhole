@@ -38,6 +38,10 @@ func TestNewRecord_RedactsSensitiveHeaders(t *testing.T) {
 	req.Header.Set("Cookie", "session=abc123")
 	req.Header.Set("X-Api-Key", "sk-live-secret")
 	req.Header.Set("proxy-authorization", "Basic dXNlcjpwYXNz") // lowercase, must still match.
+	req.Header.Set("X-Access-Token", "tok-secret")
+	req.Header.Set("X-Amz-Security-Token", "aws-secret")
+	req.Header.Set("Private-Token", "glpat-secret")
+	req.Header.Set("X-Webhook-Secret", "whsec-secret")
 	req.Header.Set("X-Request-ID", "req-42")
 
 	record := NewRecord("test-redact", req)
@@ -46,6 +50,10 @@ func TestNewRecord_RedactsSensitiveHeaders(t *testing.T) {
 	assert.Equal(t, redactedHeaderValue, record.Headers["Cookie"])
 	assert.Equal(t, redactedHeaderValue, record.Headers["X-Api-Key"])
 	assert.Equal(t, redactedHeaderValue, record.Headers["Proxy-Authorization"])
+	assert.Equal(t, redactedHeaderValue, record.Headers["X-Access-Token"])
+	assert.Equal(t, redactedHeaderValue, record.Headers["X-Amz-Security-Token"])
+	assert.Equal(t, redactedHeaderValue, record.Headers["Private-Token"])
+	assert.Equal(t, redactedHeaderValue, record.Headers["X-Webhook-Secret"])
 	assert.Equal(t, "req-42", record.Headers["X-Request-Id"])
 }
 

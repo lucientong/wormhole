@@ -74,9 +74,16 @@ func serveFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, path string) 
 
 	// Get file info.
 	stat, err := f.Stat()
-	if err != nil || stat.IsDir() {
+	if err != nil {
+		return false
+	}
+	if stat.IsDir() {
 		// If it's a directory, try index.html.
-		indexPath := path + "/" + indexHTML
+		trimmed := strings.TrimSuffix(path, "/")
+		indexPath := indexHTML
+		if trimmed != "" && trimmed != "." {
+			indexPath = trimmed + "/" + indexHTML
+		}
 		f2, err := fsys.Open(indexPath)
 		if err != nil {
 			return false
@@ -116,23 +123,34 @@ type readSeeker interface {
 	Seek(offset int64, whence int) (int64, error)
 }
 
+var contentTypes = map[string]string{
+	"html":  "text/html; charset=utf-8",
+	"css":   "text/css; charset=utf-8",
+	"js":    "application/javascript; charset=utf-8",
+	"mjs":   "application/javascript; charset=utf-8",
+	"json":  "application/json; charset=utf-8",
+	"map":   "application/json; charset=utf-8",
+	"txt":   "text/plain; charset=utf-8",
+	"xml":   "application/xml; charset=utf-8",
+	"wasm":  "application/wasm",
+	"png":   "image/png",
+	"jpg":   contentTypeJPEG,
+	"jpeg":  contentTypeJPEG,
+	"gif":   "image/gif",
+	"webp":  "image/webp",
+	"svg":   "image/svg+xml",
+	"ico":   "image/x-icon",
+	"woff":  "font/woff",
+	"woff2": "font/woff2",
+	"ttf":   "font/ttf",
+}
+
 // getContentType returns the content type for a file based on its extension.
 func getContentType(path string) string {
-	ext := strings.ToLower(path[strings.LastIndex(path, ".")+1:])
-	types := map[string]string{
-		"html":  "text/html; charset=utf-8",
-		"css":   "text/css; charset=utf-8",
-		"js":    "application/javascript; charset=utf-8",
-		"json":  "application/json; charset=utf-8",
-		"png":   "image/png",
-		"jpg":   contentTypeJPEG,
-		"jpeg":  contentTypeJPEG,
-		"gif":   "image/gif",
-		"svg":   "image/svg+xml",
-		"ico":   "image/x-icon",
-		"woff":  "font/woff",
-		"woff2": "font/woff2",
-		"ttf":   "font/ttf",
+	idx := strings.LastIndex(path, ".")
+	if idx < 0 || idx == len(path)-1 {
+		return ""
 	}
-	return types[ext]
+	ext := strings.ToLower(path[idx+1:])
+	return contentTypes[ext]
 }

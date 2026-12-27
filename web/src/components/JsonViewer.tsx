@@ -1,23 +1,36 @@
-import { Component, createMemo, Show, For } from "solid-js";
+import { Component, createMemo, createSignal, Show, For } from "solid-js";
 
 interface JsonViewerProps {
   data: string | undefined;
   maxHeight?: string;
 }
 
+const LARGE_JSON_THRESHOLD = 50_000;
+
 const JsonViewer: Component<JsonViewerProps> = (props) => {
+  const [forceExpand, setForceExpand] = createSignal(false);
+
+  const isLarge = createMemo(
+    () => (props.data?.length ?? 0) > LARGE_JSON_THRESHOLD
+  );
+
   const formatted = createMemo(() => {
     if (!props.data) return null;
 
+    if (isLarge() && !forceExpand()) {
+      return {
+        type: "large" as const,
+        data: props.data,
+      };
+    }
+
     try {
-      // Try to parse as JSON
       const parsed = JSON.parse(props.data);
       return {
         type: "json" as const,
         data: parsed,
       };
     } catch {
-      // Return as raw text
       return {
         type: "text" as const,
         data: props.data,
@@ -40,9 +53,25 @@ const JsonViewer: Component<JsonViewerProps> = (props) => {
           <Show
             when={f().type === "json"}
             fallback={
-              <pre class="whitespace-pre-wrap break-all text-[var(--color-text-primary)]">
-                {f().data as string}
-              </pre>
+              <div>
+                <Show when={f().type === "large"}>
+                  <div class="flex items-center justify-between gap-2 mb-2 px-2 py-1 rounded bg-[var(--color-bg-tertiary)] text-[11px] text-[var(--color-text-secondary)]">
+                    <span>
+                      Large payload ({(props.data?.length ?? 0).toLocaleString()} bytes) — showing raw preview
+                    </span>
+                    <button
+                      type="button"
+                      class="px-2 py-0.5 rounded bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)] hover:opacity-90"
+                      onClick={() => setForceExpand(true)}
+                    >
+                      Render JSON tree
+                    </button>
+                  </div>
+                </Show>
+                <pre class="whitespace-pre-wrap break-all text-[var(--color-text-primary)]">
+                  {f().data as string}
+                </pre>
+              </div>
             }
           >
             <JsonNode value={f().data} depth={0} />
@@ -56,11 +85,19 @@ const JsonViewer: Component<JsonViewerProps> = (props) => {
 interface JsonNodeProps {
   value: unknown;
   depth: number;
-  keyName?: string;
 }
 
 const JsonNode: Component<JsonNodeProps> = (props) => {
-  const indent = () => props.depth * 16;
+  const isContainer = () =>
+    props.value !== null && typeof props.value === "object";
+
+  const [collapsed, setCollapsed] = createSignal(
+    isContainer() &&
+      props.depth >= 2 &&
+      (Array.isArray(props.value)
+        ? props.value.length > 20
+        : Object.keys(props.value as Record<string, unknown>).length > 20)
+  );
 
   const renderValue = () => {
     const val = props.value;
@@ -83,7 +120,9 @@ const JsonNode: Component<JsonNodeProps> = (props) => {
 
     if (typeof val === "string") {
       return (
-        <span class="text-[var(--color-accent-green)]">"{val}"</span>
+        <span class="text-[var(--color-accent-green)]">
+          {JSON.stringify(val)}
+        </span>
       );
     }
 
@@ -91,13 +130,31 @@ const JsonNode: Component<JsonNodeProps> = (props) => {
       if (val.length === 0) {
         return <span class="text-[var(--color-text-muted)]">[]</span>;
       }
+      if (collapsed()) {
+        return (
+          <button
+            type="button"
+            class="text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+            onClick={() => setCollapsed(false)}
+          >
+            [{val.length} items…]
+          </button>
+        );
+      }
       return (
         <span>
-          <span class="text-[var(--color-text-muted)]">[</span>
+          <button
+            type="button"
+            class="text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+            onClick={() => setCollapsed(true)}
+            title="Collapse array"
+          >
+            [
+          </button>
           <div>
             <For each={val}>
               {(item, i) => (
-                <div style={{ "padding-left": `${indent() + 16}px` }}>
+                <div style={{ "padding-left": "16px" }}>
                   <JsonNode value={item} depth={props.depth + 1} />
                   <Show when={i() < val.length - 1}>
                     <span class="text-[var(--color-text-muted)]">,</span>
@@ -106,7 +163,7 @@ const JsonNode: Component<JsonNodeProps> = (props) => {
               )}
             </For>
           </div>
-          <span style={{ "padding-left": `${indent()}px` }} class="text-[var(--color-text-muted)]">]</span>
+          <span class="text-[var(--color-text-muted)]">]</span>
         </span>
       );
     }
@@ -116,16 +173,37 @@ const JsonNode: Component<JsonNodeProps> = (props) => {
       if (entries.length === 0) {
         return <span class="text-[var(--color-text-muted)]">{"{}"}</span>;
       }
+      if (collapsed()) {
+        return (
+          <button
+            type="button"
+            class="text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+            onClick={() => setCollapsed(false)}
+          >
+            {"{"}
+            {entries.length} keys…{"}"}
+          </button>
+        );
+      }
       return (
         <span>
-          <span class="text-[var(--color-text-muted)]">{"{"}</span>
+          <button
+            type="button"
+            class="text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+            onClick={() => setCollapsed(true)}
+            title="Collapse object"
+          >
+            {"{"}
+          </button>
           <div>
             <For each={entries}>
               {([key, v], i) => (
-                <div style={{ "padding-left": `${indent() + 16}px` }}>
-                  <span class="text-[var(--color-accent-red)]">"{key}"</span>
+                <div style={{ "padding-left": "16px" }}>
+                  <span class="text-[var(--color-accent-red)]">
+                    {JSON.stringify(key)}
+                  </span>
                   <span class="text-[var(--color-text-muted)]">: </span>
-                  <JsonNode value={v} depth={props.depth + 1} keyName={key} />
+                  <JsonNode value={v} depth={props.depth + 1} />
                   <Show when={i() < entries.length - 1}>
                     <span class="text-[var(--color-text-muted)]">,</span>
                   </Show>
@@ -133,7 +211,7 @@ const JsonNode: Component<JsonNodeProps> = (props) => {
               )}
             </For>
           </div>
-          <span style={{ "padding-left": `${indent()}px` }} class="text-[var(--color-text-muted)]">{"}"}</span>
+          <span class="text-[var(--color-text-muted)]">{"}"}</span>
         </span>
       );
     }

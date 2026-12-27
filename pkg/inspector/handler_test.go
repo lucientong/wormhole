@@ -1,9 +1,12 @@
 package inspector
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -522,4 +525,146 @@ func TestParseIntParam(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestHandler_FilterRecords(t *testing.T) {
+	i := New(DefaultConfig())
+	h := NewHandler(i)
+	defer h.Close()
+
+	add := func(method, rawURL string, status int) {
+		req := httptest.NewRequest(method, rawURL, nil)
+		resp := &http.Response{StatusCode: status, Status: http.StatusText(status), Header: http.Header{}}
+		i.Capture(req, nil, resp, nil, 0, nil)
+	}
+	add("GET", "http://api.local/users", 200)
+	add("POST", "http://api.local/orders", 201)
+	add("GET", "http://web.local/missing", 404)
+	add("DELETE", "http://api.local/orders/1", 500)
+
+	req := httptest.NewRequest("GET", "/api/inspector/records?method=get&status=404", nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	var summaries []*RecordSummary
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &summaries))
+	require.Len(t, summaries, 1)
+	assert.Equal(t, "/missing", summaries[0].Path)
+
+	req = httptest.NewRequest("GET", "/api/inspector/records?status=2xx&q=api.local", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &summaries))
+	assert.Len(t, summaries, 2)
+
+	req = httptest.NewRequest("GET", "/api/inspector/records?limit=-5&offset=-3", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &summaries))
+	assert.Len(t, summaries, 4)
+}
+
+func TestHandler_MutatingEndpointsRejectDisallowedOrigin(t *testing.T) {
+	i := New(DefaultConfig())
+	h := NewHandler(i)
+	defer h.Close()
+
+	rec := i.Capture(httptest.NewRequest("GET", "http://example.com/a", nil), nil, nil, nil, 0, nil)
+
+	for _, path := range []string{
+		"/api/inspector/clear",
+		"/api/inspector/toggle",
+		"/api/inspector/records/" + rec.ID + "/replay",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Origin", "https://evil.example.com")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		assert.Equal(t, http.StatusForbidden, rr.Code, path)
+	}
+}
+
+func TestHandler_Replay(t *testing.T) {
+	i := New(DefaultConfig())
+	h := NewHandler(i)
+	defer h.Close()
+
+	rec := i.Capture(httptest.NewRequest("POST", "http://example.com/hook", nil), []byte(`{"ok":true}`), nil, nil, 0, nil)
+
+	// Unconfigured replayer returns 501.
+	req := httptest.NewRequest(http.MethodPost, "/api/inspector/records/"+rec.ID+"/replay", nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusNotImplemented, rr.Code)
+
+	// Success case.
+	var replayedID string
+	h.SetReplayer(func(_ context.Context, r *Record) (int, error) {
+		replayedID = r.ID
+		return http.StatusAccepted, nil
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/inspector/records/"+rec.ID+"/replay", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, rec.ID, replayedID)
+
+	// Error case returns 502.
+	h.SetReplayer(func(_ context.Context, _ *Record) (int, error) {
+		return http.StatusBadGateway, errors.New("upstream down")
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/inspector/records/"+rec.ID+"/replay", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadGateway, rr.Code)
+
+	// Missing record returns 404.
+	req = httptest.NewRequest(http.MethodPost, "/api/inspector/records/missing/replay", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusNotFound, rr.Code)
+}
+
+func TestHandler_SetCORSOrigin_Concurrent(t *testing.T) {
+	i := New(DefaultConfig())
+	h := NewHandler(i)
+	defer h.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 200; j++ {
+			if j%2 == 0 {
+				h.SetCORSOrigin("https://app.example.com")
+			} else {
+				h.SetCORSOrigin("")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 200; j++ {
+			req := httptest.NewRequest("GET", "/api/inspector/records", nil)
+			req.Header.Set("Origin", "http://localhost:4040")
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestHandler_CORS_VaryOrigin(t *testing.T) {
+	i := New(DefaultConfig())
+	h := NewHandler(i)
+	defer h.Close()
+
+	req := httptest.NewRequest("GET", "/api/inspector/records", nil)
+	req.Header.Set("Origin", "http://localhost:4040")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	assert.Equal(t, "http://localhost:4040", rr.Header().Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, rr.Header().Get("Vary"), "Origin")
 }

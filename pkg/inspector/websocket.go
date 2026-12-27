@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,12 +34,15 @@ type WSMessage struct {
 
 // WSHub manages WebSocket connections.
 type WSHub struct {
-	inspector *Inspector
-	upgrader  websocket.Upgrader
-	clients   map[*WSClient]struct{}
-	mu        sync.RWMutex
-	ctx       context.Context
-	cancel    context.CancelFunc
+	inspector   *Inspector
+	upgrader    websocket.Upgrader
+	checkOrigin func(*http.Request) bool
+	clients     map[*WSClient]struct{}
+	mu          sync.RWMutex
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 // WSClient represents a connected WebSocket client.
@@ -52,25 +57,68 @@ type WSClient struct {
 func NewWSHub(inspector *Inspector) *WSHub {
 	ctx, cancel := context.WithCancel(context.Background())
 	hub := &WSHub{
-		inspector: inspector,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
-			CheckOrigin: func(_ *http.Request) bool {
-				return true // Allow all origins for local development.
-			},
-		},
-		clients: make(map[*WSClient]struct{}),
-		ctx:     ctx,
-		cancel:  cancel,
+		inspector:   inspector,
+		checkOrigin: defaultWSCheckOrigin,
+		clients:     make(map[*WSClient]struct{}),
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+	hub.upgrader = websocket.Upgrader{
+		ReadBufferSize:  1024,
+		WriteBufferSize: 1024,
+		CheckOrigin:     hub.verifyOrigin,
 	}
 
+	hub.wg.Add(1)
 	go hub.run()
 	return hub
 }
 
+// SetCheckOrigin overrides the WebSocket Origin validator.
+// Passing nil restores the default localhost/same-host policy.
+func (h *WSHub) SetCheckOrigin(fn func(*http.Request) bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if fn == nil {
+		h.checkOrigin = defaultWSCheckOrigin
+		return
+	}
+	h.checkOrigin = fn
+}
+
+func (h *WSHub) verifyOrigin(r *http.Request) bool {
+	h.mu.RLock()
+	fn := h.checkOrigin
+	h.mu.RUnlock()
+	if fn == nil {
+		return defaultWSCheckOrigin(r)
+	}
+	return fn(r)
+}
+
+func defaultWSCheckOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients (CLI, Go dialers) omit Origin.
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	return isLocalHostname(u.Hostname())
+}
+
+func isLocalHostname(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 // run listens for new records and broadcasts to clients.
 func (h *WSHub) run() {
+	defer h.wg.Done()
 	ch := h.inspector.Subscribe()
 	defer h.inspector.Unsubscribe(ch)
 
@@ -126,7 +174,13 @@ func (h *WSHub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	h.clients[client] = struct{}{}
+	h.wg.Add(2)
 	h.mu.Unlock()
 
 	log.Debug().Str("addr", conn.RemoteAddr().String()).Msg("WebSocket client connected")
@@ -155,11 +209,13 @@ func (h *WSHub) ClientCount() int {
 	return len(h.clients)
 }
 
-// Close closes the hub and all connections.
+// Close closes the hub, disconnects all clients, and waits for all background
+// goroutines to exit.
 func (h *WSHub) Close() {
 	h.cancel()
 
 	h.mu.Lock()
+	h.closed = true
 	clients := h.clients
 	h.clients = make(map[*WSClient]struct{})
 	h.mu.Unlock()
@@ -169,6 +225,8 @@ func (h *WSHub) Close() {
 		close(client.send)
 		_ = client.conn.Close()
 	}
+
+	h.wg.Wait()
 }
 
 // readPump reads messages from the WebSocket connection.
@@ -177,6 +235,7 @@ func (c *WSClient) readPump() {
 		c.hub.removeClient(c)
 		_ = c.conn.Close()
 		close(c.done)
+		c.hub.wg.Done()
 	}()
 
 	c.conn.SetReadLimit(4096)
@@ -205,6 +264,7 @@ func (c *WSClient) writePump() {
 	defer func() {
 		ticker.Stop()
 		_ = c.conn.Close()
+		c.hub.wg.Done()
 	}()
 
 	for {
@@ -300,7 +360,7 @@ func (c *WSClient) sendStats() {
 		Enabled  bool `json:"enabled"`
 	}{
 		Count:    c.hub.inspector.Count(),
-		Capacity: c.hub.inspector.storage.Capacity(),
+		Capacity: c.hub.inspector.Capacity(),
 		Enabled:  c.hub.inspector.IsEnabled(),
 	}
 	c.sendMessage(WSMessage{
