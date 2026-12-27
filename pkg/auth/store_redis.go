@@ -18,7 +18,15 @@ const (
 	// in pkg/server for the same rationale: SCAN iterates in bounded
 	// batches instead of blocking the whole keyspace like KEYS would).
 	redisAuthScanCount = 200
+
+	// redisOpTimeout bounds every individual Redis operation so a stalled
+	// Redis connection cannot hang auth validation or admin endpoints forever.
+	redisOpTimeout = 5 * time.Second
 )
+
+func redisOpContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), redisOpTimeout)
+}
 
 // RedisStore implements Store using Redis, so that team records and the
 // token-revocation blacklist are visible to every node in a cluster instead
@@ -76,7 +84,8 @@ func (s *RedisStore) SaveTeam(team *TeamInfo) error {
 	if err != nil {
 		return fmt.Errorf("marshal team: %w", err)
 	}
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	if err := s.client.Set(ctx, redisAuthTeamPrefix+team.Name, data, 0).Err(); err != nil {
 		return fmt.Errorf("save team %q: %w", team.Name, err)
 	}
@@ -85,7 +94,8 @@ func (s *RedisStore) SaveTeam(team *TeamInfo) error {
 
 // GetTeam retrieves a team from Redis.
 func (s *RedisStore) GetTeam(name string) (*TeamInfo, error) {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	data, err := s.client.Get(ctx, redisAuthTeamPrefix+name).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return nil, ErrTeamNotFound
@@ -102,7 +112,8 @@ func (s *RedisStore) GetTeam(name string) (*TeamInfo, error) {
 
 // ListTeams returns all teams from Redis.
 func (s *RedisStore) ListTeams() ([]TeamInfo, error) {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	values, err := s.scanValues(ctx, redisAuthTeamPrefix+"*")
 	if err != nil {
 		return nil, fmt.Errorf("list teams: %w", err)
@@ -119,7 +130,8 @@ func (s *RedisStore) ListTeams() ([]TeamInfo, error) {
 
 // DeleteTeam removes a team from Redis.
 func (s *RedisStore) DeleteTeam(name string) error {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	if err := s.client.Del(ctx, redisAuthTeamPrefix+name).Err(); err != nil {
 		return fmt.Errorf("delete team %q: %w", name, err)
 	}
@@ -134,7 +146,8 @@ func (s *RedisStore) DeleteTeam(name string) error {
 // have expired anyway (mirrors SQLiteStore/MemoryStore's
 // CleanupExpiredRevocations semantics without needing a separate sweep).
 func (s *RedisStore) SaveRevokedToken(tokenID string, expiresAt time.Time) error {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	key := redisAuthRevokedPrefix + tokenID
 
 	var ttl time.Duration
@@ -157,7 +170,8 @@ func (s *RedisStore) SaveRevokedToken(tokenID string, expiresAt time.Time) error
 
 // IsTokenRevoked checks if a token is revoked.
 func (s *RedisStore) IsTokenRevoked(tokenID string) (bool, error) {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	n, err := s.client.Exists(ctx, redisAuthRevokedPrefix+tokenID).Result()
 	if err != nil {
 		return false, fmt.Errorf("check revoked token %q: %w", tokenID, err)
@@ -167,7 +181,8 @@ func (s *RedisStore) IsTokenRevoked(tokenID string) (bool, error) {
 
 // RemoveRevokedToken removes a token from the revocation list.
 func (s *RedisStore) RemoveRevokedToken(tokenID string) error {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	if err := s.client.Del(ctx, redisAuthRevokedPrefix+tokenID).Err(); err != nil {
 		return fmt.Errorf("remove revoked token %q: %w", tokenID, err)
 	}
@@ -186,7 +201,8 @@ func (s *RedisStore) CleanupExpiredRevocations() (int, error) {
 
 // CountRevokedTokens returns the number of revoked tokens currently tracked.
 func (s *RedisStore) CountRevokedTokens() (int, error) {
-	ctx := context.Background()
+	ctx, cancel := redisOpContext()
+	defer cancel()
 	keys, err := s.scanKeys(ctx, redisAuthRevokedPrefix+"*")
 	if err != nil {
 		return 0, fmt.Errorf("count revoked tokens: %w", err)

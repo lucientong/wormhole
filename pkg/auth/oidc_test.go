@@ -565,3 +565,64 @@ func TestAuthValidateToken_OIDCIntegration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "user@example.com", claims.TeamName)
 }
+
+func TestOIDCValidator_MissingExpRejected(t *testing.T) {
+	key := testGenRSAKey(t)
+	srv := testFakeOIDCServer(t, key)
+
+	v, err := NewOIDCValidator(OIDCConfig{Issuer: srv.URL, ClientID: "my-client"})
+	require.NoError(t, err)
+
+	jwt := testBuildJWT(t, key, srv.URL, "my-client", "user@example.com", map[string]interface{}{
+		claimEmail: "user@example.com",
+	}, 0)
+
+	_, err = v.ValidateToken(jwt)
+	require.ErrorIs(t, err, ErrInvalidToken)
+	assert.Contains(t, err.Error(), "missing exp")
+}
+
+func TestOIDCValidator_EmptyJWKSRetainsExistingKeys(t *testing.T) {
+	key := testGenRSAKey(t)
+	var serveEmpty atomic.Bool
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":   srv.URL,
+			"jwks_uri": srv.URL + "/.well-known/jwks.json",
+		})
+	})
+	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if serveEmpty.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{}})
+			return
+		}
+		pub := &key.PublicKey
+		nB64 := base64.RawURLEncoding.EncodeToString(pub.N.Bytes())
+		eB64 := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes())
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{
+				{"kty": jwkKeyTypeRSA, "kid": "key-1", "alg": jwtAlgRS256, "use": "sig", "n": nB64, "e": eB64},
+			},
+		})
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	v, err := NewOIDCValidator(OIDCConfig{Issuer: srv.URL, ClientID: "cli"})
+	require.NoError(t, err)
+	require.NoError(t, v.refreshKeys())
+
+	serveEmpty.Store(true)
+	err = v.refreshKeys()
+	require.Error(t, err)
+
+	v.mu.RLock()
+	_, stillCached := v.keyCache["key-1"]
+	v.mu.RUnlock()
+	assert.True(t, stillCached)
+}

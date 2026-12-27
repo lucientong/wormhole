@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"io"
 	"testing"
 	"time"
 
@@ -68,4 +69,20 @@ func TestAuditLogger_ClientEvents(t *testing.T) {
 	events, err := store.Query(AuditQuery{Limit: 10})
 	require.NoError(t, err)
 	assert.Len(t, events, 2)
+}
+
+func TestAuditConcurrentToggle(t *testing.T) {
+	logger := NewAuditLogger(AuditLoggerConfig{Writer: io.Discard})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 1000 {
+			logger.SetEnabled(i%2 == 0)
+		}
+	}()
+	for range 1000 {
+		logger.LogAuthSuccess("127.0.0.1", "team", RoleMember, "session", "app")
+		_ = logger.IsEnabled()
+	}
+	<-done
 }

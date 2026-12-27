@@ -103,7 +103,7 @@ func SaveCredentials(path, server, token string, expiresAt time.Time) error {
 		return fmt.Errorf("marshal credentials: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := writeFileAtomic(path, data, 0o600); err != nil {
 		return fmt.Errorf("write credentials: %w", err)
 	}
 
@@ -141,10 +141,47 @@ func SaveCredentialsFull(path string, creds Credentials) error {
 		return fmt.Errorf("marshal credentials: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := writeFileAtomic(path, data, 0o600); err != nil {
 		return fmt.Errorf("write credentials: %w", err)
 	}
 
+	return nil
+}
+
+// writeFileAtomic writes data to a temporary file in the same directory as path
+// and atomically renames it into place so crashes never leave truncated JSON.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".credentials-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return err
+	}
 	return nil
 }
 
@@ -226,5 +263,5 @@ func DeleteCredentials(path, server string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, newData, 0o600)
+	return writeFileAtomic(path, newData, 0o600)
 }
