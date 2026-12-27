@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -66,19 +67,40 @@ func init() {
 func runConnect(cmd *cobra.Command, args []string) {
 	target := args[0]
 
+	serverAddr := connectServer
+	if !cmd.Flags().Changed("server") {
+		if env := os.Getenv("WORMHOLE_SERVER"); env != "" {
+			serverAddr = env
+		}
+	}
+	token := connectToken
+	tokenSet := cmd.Flags().Changed("token")
+	if !tokenSet {
+		if env := os.Getenv("WORMHOLE_TOKEN"); env != "" {
+			token = env
+			tokenSet = true
+		}
+	}
+	tlsEnabled := connectTLS
+	if !cmd.Flags().Changed("tls") {
+		if b, ok := envTLS(); ok {
+			tlsEnabled = b
+		}
+	}
+
 	cfg := client.DefaultConfig()
-	cfg.ServerAddr = connectServer
+	cfg.ServerAddr = serverAddr
 	cfg.LocalPort = connectLocalPort
 	cfg.LocalHost = connectLocalHost
-	cfg.Token = connectToken
+	cfg.Token = token
 	cfg.ConnectTarget = target
-	cfg.TLSEnabled = connectTLS
+	cfg.TLSEnabled = tlsEnabled
 	cfg.TLSInsecure = connectTLSInsecure
 	cfg.TLSCACert = connectTLSCA
 	// Connect mode has no relay fallback — P2P is the only transport, so it
 	// must stay on regardless of any global default.
 	cfg.P2PEnabled = true
-	resolveClientCredentials(&cfg, cmd.Flags().Changed("token"))
+	resolveClientCredentials(&cfg, tokenSet)
 
 	c := client.NewClient(cfg)
 
@@ -93,7 +115,7 @@ func runConnect(cmd *cobra.Command, args []string) {
 
 	fmt.Printf("Connecting to %s, requesting P2P match for %q...\n", cfg.ServerAddr, target)
 
-	if err := c.Start(ctx); err != nil {
+	if err := c.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
 		_ = c.Close()
 		log.Fatal().Err(err).Msg("wormhole connect failed")

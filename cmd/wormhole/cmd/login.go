@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lucientong/wormhole/pkg/auth"
 	"github.com/rs/zerolog/log"
@@ -79,20 +81,20 @@ func runLogin(_ *cobra.Command, _ []string) {
 		log.Fatal().Err(err).Msg("Failed to start device flow")
 	}
 
-	// Display the verification URL and user code.
-	fmt.Printf("╔══════════════════════════════════════════════════════════╗\n")
-	fmt.Printf("║  Open the following URL in your browser:                 ║\n")
-	fmt.Printf("║                                                          ║\n")
-	if dc.VerificationURIComplete != "" {
-		fmt.Printf("║  %s\n", dc.VerificationURIComplete)
-	} else {
-		fmt.Printf("║  %s\n", dc.VerificationURI)
-		fmt.Printf("║                                                          ║\n")
-		fmt.Printf("║  Enter code:  %-10s                               ║\n", dc.UserCode)
+	// Display the verification URL and user code with aligned box borders.
+	lines := []string{
+		"Open the following URL in your browser:",
+		"",
 	}
-	fmt.Printf("║                                                          ║\n")
-	fmt.Printf("║  Expires in %d seconds.                                 ║\n", dc.ExpiresIn)
-	fmt.Printf("╚══════════════════════════════════════════════════════════╝\n\n")
+	if dc.VerificationURIComplete != "" {
+		lines = append(lines, dc.VerificationURIComplete)
+	} else {
+		lines = append(lines, dc.VerificationURI, "", fmt.Sprintf("Enter code:  %s", dc.UserCode))
+	}
+	lines = append(lines, "", fmt.Sprintf("Expires in %d seconds.", dc.ExpiresIn))
+
+	fmt.Print(formatLoginBox(lines))
+	fmt.Println()
 	fmt.Printf("Waiting for authentication...")
 
 	result, err := auth.PollDeviceFlow(ctx, dc)
@@ -140,4 +142,24 @@ func runLogin(_ *cobra.Command, _ []string) {
 	fmt.Printf("\nOr configure the server with:\n")
 	fmt.Printf("  wormhole server --require-auth --oidc-issuer %s --oidc-client-id %s\n\n",
 		loginOIDCIssuer, loginClientID)
+}
+
+// formatLoginBox renders lines inside a Unicode box whose right border adapts
+// dynamically to the widest line (minimum inner width of 54 characters).
+func formatLoginBox(lines []string) string {
+	width := 54
+	for _, line := range lines {
+		if n := utf8.RuneCountInString(line); n > width {
+			width = n
+		}
+	}
+	border := strings.Repeat("═", width+4)
+	var b strings.Builder
+	fmt.Fprintf(&b, "╔%s╗\n", border)
+	for _, line := range lines {
+		pad := width - utf8.RuneCountInString(line)
+		fmt.Fprintf(&b, "║  %s%s  ║\n", line, strings.Repeat(" ", pad))
+	}
+	fmt.Fprintf(&b, "╚%s╝\n", border)
+	return b.String()
 }

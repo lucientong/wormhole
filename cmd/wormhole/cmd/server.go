@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/signal"
@@ -223,12 +224,26 @@ func normalizeReservedSubdomains(v []string) []string {
 
 // buildServerConfig assembles a server.Config from CLI flags.
 func buildServerConfig(cmd *cobra.Command) server.Config {
-	// Support WORMHOLE_DOMAIN environment variable as default for --domain.
+	// Support environment variable fallbacks when flags weren't explicitly set.
 	if serverDomain == "" {
 		if envDomain := os.Getenv("WORMHOLE_DOMAIN"); envDomain != "" {
 			serverDomain = envDomain
 		} else {
 			serverDomain = defaultDomain
+		}
+	}
+	authSecret := serverAuthSecret
+	if !cmd.Flags().Changed("auth-secret") && authSecret == "" {
+		authSecret = os.Getenv("WORMHOLE_AUTH_SECRET")
+	}
+	adminToken := serverAdminToken
+	if !cmd.Flags().Changed("admin-token") && adminToken == "" {
+		adminToken = os.Getenv("WORMHOLE_ADMIN_TOKEN")
+	}
+	tlsEnabled := serverTLSEnabled
+	if !cmd.Flags().Changed("tls") {
+		if b, ok := envTLS(); ok {
+			tlsEnabled = b
 		}
 	}
 
@@ -237,13 +252,13 @@ func buildServerConfig(cmd *cobra.Command) server.Config {
 	config.HTTPAddr = net.JoinHostPort(serverHost, strconv.Itoa(serverHTTPPort))
 	config.AdminAddr = net.JoinHostPort(serverAdminHost, strconv.Itoa(serverAdminPort))
 	config.Domain = serverDomain
-	config.TLSEnabled = serverTLSEnabled
+	config.TLSEnabled = tlsEnabled
 	config.TLSCertFile = serverTLSCert
 	config.TLSKeyFile = serverTLSKey
 	config.RequireAuth = serverRequireAuth
 	config.AuthTokens = serverAuthTokens
-	config.AuthSecret = serverAuthSecret
-	config.AdminToken = serverAdminToken
+	config.AuthSecret = authSecret
+	config.AdminToken = adminToken
 	config.PersistencePath = serverPersistencePath
 	config.MaxClients = serverMaxClients
 	config.MaxTunnelsPerClient = serverMaxTunnelsPerCli
@@ -257,10 +272,14 @@ func buildServerConfig(cmd *cobra.Command) server.Config {
 	applyTunnelTLSDefaults(cmd, &config)
 
 	switch serverPersistence {
+	case "", "memory":
+		config.Persistence = server.PersistenceMemory
 	case "sqlite":
 		config.Persistence = server.PersistenceSQLite
 	case "redis":
 		config.Persistence = server.PersistenceRedis
+	default:
+		log.Fatal().Str("persistence", serverPersistence).Msg("Invalid --persistence value (must be memory, sqlite, or redis)")
 	}
 	config.AuthRedisAddr = serverAuthRedisAddr
 	config.AuthRedisPassword = serverAuthRedisPassword
@@ -270,8 +289,13 @@ func buildServerConfig(cmd *cobra.Command) server.Config {
 	config.AuditPath = serverAuditPath
 	config.AuditBufferSize = serverAuditBufferSize
 	config.AuditRetentionDays = serverAuditRetentionDays
-	if serverAuditPersistence == "sqlite" {
+	switch serverAuditPersistence {
+	case "", "memory":
+		config.AuditPersistence = server.PersistenceMemory
+	case "sqlite":
 		config.AuditPersistence = server.PersistenceSQLite
+	default:
+		log.Fatal().Str("audit_persistence", serverAuditPersistence).Msg("Invalid --audit-persistence value (must be memory or sqlite)")
 	}
 
 	config.OIDCIssuer = serverOIDCIssuer
@@ -332,7 +356,7 @@ func runServer(cmd *cobra.Command, _ []string) {
 		cancel()
 	}()
 
-	if err := srv.Start(ctx); err != nil {
+	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
 		log.Fatal().Err(err).Msg("Server failed")
 	}

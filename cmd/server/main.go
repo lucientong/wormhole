@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net"
 	"os"
@@ -75,10 +76,12 @@ func main() {
 	config.MaxTunnelsPerClient = *maxTunnelsPerClient
 
 	switch *persistence {
+	case "", "memory":
+		config.Persistence = server.PersistenceMemory
 	case "sqlite":
 		config.Persistence = server.PersistenceSQLite
 	default:
-		config.Persistence = server.PersistenceMemory
+		log.Fatal().Str("persistence", *persistence).Msg("Invalid -persistence value (must be memory or sqlite)")
 	}
 	config.PersistencePath = *persistencePath
 	config.EnableMetrics = *enableMetrics
@@ -119,7 +122,7 @@ func main() {
 	}()
 
 	// Start server.
-	if err := srv.Start(ctx); err != nil {
+	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
 		log.Fatal().Err(err).Msg("Server failed")
 	}
