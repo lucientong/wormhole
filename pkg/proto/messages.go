@@ -10,11 +10,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/lucientong/wormhole/pkg/proto/pb"
 	"google.golang.org/protobuf/proto"
 )
+
+// HTTPStreamReuse is advertised only by peers that understand the private
+// response marker and can exchange multiple requests on one tunnel stream.
+const HTTPStreamReuse = "http-stream-reuse"
 
 // Protocol represents the tunnel protocol type.
 type Protocol int32
@@ -350,20 +355,54 @@ func DecodeControlMessageJSON(data []byte) (*ControlMessage, error) {
 // maxControlMessageSize limits the size of a single control message (1 MB).
 const maxControlMessageSize = 1 << 20
 
-// WriteControlMessage writes a length-prefixed control message to w.
+// maxPooledControlBufSize caps buffers retained in controlMsgBufPool to avoid
+// pinning rare large allocations in memory.
+const maxPooledControlBufSize = 64 * 1024
+
+var controlMsgBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 512)
+		return &b
+	},
+}
+
+// WriteControlMessage writes a length-prefixed control message to w in a
+// single Write call using a pooled buffer.
 func WriteControlMessage(w io.Writer, m *ControlMessage) error {
-	data, err := m.Encode()
+	bufPtr := controlMsgBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:4]
+
+	var err error
+	buf, err = proto.MarshalOptions{}.MarshalAppend(buf, m.toProtobuf())
 	if err != nil {
+		if cap(buf) >= 4 && cap(buf) <= maxPooledControlBufSize {
+			*bufPtr = buf[:0]
+			controlMsgBufPool.Put(bufPtr)
+		}
 		return fmt.Errorf("encode control message: %w", err)
 	}
-	// Write 4-byte big-endian length header.
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return fmt.Errorf("write length header: %w", err)
+
+	payloadLen := len(buf) - 4
+	if payloadLen > maxControlMessageSize {
+		if cap(buf) <= maxPooledControlBufSize {
+			*bufPtr = buf[:0]
+			controlMsgBufPool.Put(bufPtr)
+		}
+		return fmt.Errorf("control message too large: %d bytes", payloadLen)
 	}
-	if _, err := w.Write(data); err != nil {
-		return fmt.Errorf("write payload: %w", err)
+
+	binary.BigEndian.PutUint32(buf[:4], uint32(payloadLen)) // #nosec G115 - bounded by maxControlMessageSize (1MB)
+	n, writeErr := w.Write(buf)
+	if writeErr == nil && n != len(buf) {
+		writeErr = io.ErrShortWrite
+	}
+
+	if cap(buf) <= maxPooledControlBufSize {
+		*bufPtr = buf[:0]
+		controlMsgBufPool.Put(bufPtr)
+	}
+	if writeErr != nil {
+		return fmt.Errorf("write control message: %w", writeErr)
 	}
 	return nil
 }
@@ -376,11 +415,38 @@ func ReadControlMessage(r io.Reader) (*ControlMessage, error) {
 		return nil, fmt.Errorf("read length header: %w", err)
 	}
 	length := binary.BigEndian.Uint32(hdr[:])
+	if length == 0 {
+		return nil, fmt.Errorf("empty control message")
+	}
 	if length > maxControlMessageSize {
 		return nil, fmt.Errorf("control message too large: %d bytes", length)
 	}
-	// Read exactly length bytes.
-	payload := make([]byte, length)
+
+	// Borrow a pooled read buffer for common message sizes; DecodeControlMessage
+	// copies all strings/values out and never retains the input slice.
+	var (
+		payload []byte
+		bufPtr  *[]byte
+	)
+	if length <= maxPooledControlBufSize {
+		bufPtr = controlMsgBufPool.Get().(*[]byte)
+		b := *bufPtr
+		if cap(b) < int(length) {
+			b = make([]byte, length)
+		} else {
+			b = b[:length]
+		}
+		payload = b
+		defer func() {
+			if cap(payload) <= maxPooledControlBufSize {
+				*bufPtr = payload[:0]
+				controlMsgBufPool.Put(bufPtr)
+			}
+		}()
+	} else {
+		payload = make([]byte, length)
+	}
+
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return nil, fmt.Errorf("read payload: %w", err)
 	}

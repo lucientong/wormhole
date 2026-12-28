@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"os"
 	"os/signal"
@@ -129,7 +130,7 @@ func main() {
 	}()
 
 	// Start client.
-	if err := c.Start(ctx); err != nil {
+	if err := c.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
 		// Graceful shutdown: send CloseRequest to server before exiting.
 		_ = c.Close()

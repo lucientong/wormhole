@@ -2,8 +2,11 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -12,6 +15,19 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
+
+// envTLS parses WORMHOLE_TLS if present and non-empty.
+func envTLS() (val, ok bool) {
+	raw := os.Getenv("WORMHOLE_TLS")
+	if raw == "" {
+		return false, false
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, false
+	}
+	return b, true
+}
 
 var (
 	clientServer        string
@@ -103,8 +119,29 @@ func runClient(cmd *cobra.Command, _ []string) {
 	if err := client.ValidateProtocolString(clientProtocol); err != nil {
 		log.Fatal().Err(err).Msg("Invalid --protocol")
 	}
-	startClient(clientLocalPort, clientServer, clientLocalHost, clientSubdomain,
-		clientToken, cmd.Flags().Changed("token"), clientInspectorPort, clientInspectorHost, clientP2PEnabled, clientTLS, clientTLSInsecure, clientTLSCA,
+	serverAddr := clientServer
+	if !cmd.Flags().Changed("server") {
+		if env := os.Getenv("WORMHOLE_SERVER"); env != "" {
+			serverAddr = env
+		}
+	}
+	token := clientToken
+	tokenSet := cmd.Flags().Changed("token")
+	if !tokenSet {
+		if env := os.Getenv("WORMHOLE_TOKEN"); env != "" {
+			token = env
+			tokenSet = true
+		}
+	}
+	tlsEnabled := clientTLS
+	if !cmd.Flags().Changed("tls") {
+		if b, ok := envTLS(); ok {
+			tlsEnabled = b
+		}
+	}
+
+	startClient(clientLocalPort, serverAddr, clientLocalHost, clientSubdomain,
+		token, tokenSet, clientInspectorPort, clientInspectorHost, clientP2PEnabled, tlsEnabled, clientTLSInsecure, clientTLSCA,
 		clientProtocol, clientHostname, clientPathPrefix, clientCtrlPort)
 }
 
@@ -116,10 +153,27 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 	}
 
 	cfg := fc.ToClientConfig(client.DefaultConfig())
+	if fc.Server == "" {
+		if env := os.Getenv("WORMHOLE_SERVER"); env != "" {
+			cfg.ServerAddr = env
+		}
+	}
+	if !fc.TLS {
+		if b, ok := envTLS(); ok {
+			cfg.TLSEnabled = b
+		}
+	}
+	tokenSet := fc.Token != ""
+	if !tokenSet {
+		if env := os.Getenv("WORMHOLE_TOKEN"); env != "" {
+			cfg.Token = env
+			tokenSet = true
+		}
+	}
 	if ctrlPort > 0 {
 		cfg.CtrlPort = ctrlPort
 	}
-	resolveClientCredentials(&cfg, fc.Token != "")
+	resolveClientCredentials(&cfg, tokenSet)
 
 	c := client.NewClient(cfg)
 
@@ -132,14 +186,21 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
+	var reloadMu sync.Mutex
 	go func() {
 		for sig := range sigCh {
 			switch sig {
 			case syscall.SIGHUP:
 				log.Info().Msg("SIGHUP received — reloading config file")
-				if reloadErr := reloadClientConfig(ctx, cfgPath, c); reloadErr != nil {
-					log.Error().Err(reloadErr).Msg("Failed to reload config file; keeping current config")
-				}
+				go func() {
+					reloadMu.Lock()
+					defer reloadMu.Unlock()
+					reloadCtx, reloadCancel := context.WithTimeout(ctx, 15*time.Second)
+					defer reloadCancel()
+					if reloadErr := reloadClientConfig(reloadCtx, cfgPath, c); reloadErr != nil {
+						log.Error().Err(reloadErr).Msg("Failed to reload config file; keeping current config")
+					}
+				}()
 			default:
 				log.Info().Str("signal", sig.String()).Msg("Received shutdown signal")
 				cancel()
@@ -148,7 +209,7 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 		}
 	}()
 
-	if err := c.Start(ctx); err != nil {
+	if err := c.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
 		_ = c.Close()
 		log.Fatal().Err(err).Msg("Client failed")
@@ -220,7 +281,7 @@ func startClient(localPort int, serverAddr, localHost, subdomain, token string, 
 		cancel()
 	}()
 
-	if err := c.Start(ctx); err != nil {
+	if err := c.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
 		// Graceful shutdown: send CloseRequest to server before exiting.
 		_ = c.Close()
@@ -282,7 +343,10 @@ func refreshSavedCredentials(ctx context.Context, creds *auth.Credentials) *auth
 		return nil
 	}
 
-	result, err := auth.RefreshAccessToken(ctx, creds.TokenEndpoint, creds.ClientID, creds.RefreshToken)
+	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	result, err := auth.RefreshAccessToken(refreshCtx, creds.TokenEndpoint, creds.ClientID, creds.RefreshToken)
 	if err != nil {
 		log.Warn().Err(err).Str("server", creds.Server).Msg("Failed to refresh access token")
 		return nil

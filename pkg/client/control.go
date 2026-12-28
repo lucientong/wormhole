@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
 )
+
+const maxCtrlRequestBodyBytes = 1 << 20 // 1 MB
 
 // TunnelInfo is the JSON representation of an active tunnel for the control API.
 type TunnelInfo struct {
@@ -108,14 +111,20 @@ type createTunnelRequest struct {
 // (backing `wormhole tunnels create`), the imperative counterpart to the
 // declarative config-file + SIGHUP reload workflow.
 func (c *Client) handleCtrlCreateTunnel(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxCtrlRequestBodyBytes)
+
 	var req createTunnelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
 		return
 	}
 
-	if req.Name == "" {
+	if strings.TrimSpace(req.Name) == "" {
 		http.Error(w, "name is required", http.StatusBadRequest)
+		return
+	}
+	if req.LocalPort < 1 || req.LocalPort > 65535 {
+		http.Error(w, fmt.Sprintf("local_port must be in 1-65535, got %d", req.LocalPort), http.StatusBadRequest)
 		return
 	}
 	if err := ValidateProtocolString(req.Protocol); err != nil {
@@ -123,6 +132,10 @@ func (c *Client) handleCtrlCreateTunnel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	protocol := req.Protocol
+	if protocol == "" {
+		protocol = protocolHTTP
+	}
 	localHost := req.LocalHost
 	if localHost == "" {
 		localHost = defaultLocalHost
@@ -131,7 +144,7 @@ func (c *Client) handleCtrlCreateTunnel(w http.ResponseWriter, r *http.Request) 
 		Name:       req.Name,
 		LocalPort:  req.LocalPort,
 		LocalHost:  localHost,
-		Protocol:   req.Protocol,
+		Protocol:   protocol,
 		Subdomain:  req.Subdomain,
 		Hostname:   req.Hostname,
 		PathPrefix: req.PathPrefix,
@@ -139,7 +152,14 @@ func (c *Client) handleCtrlCreateTunnel(w http.ResponseWriter, r *http.Request) 
 
 	at, err := c.CreateTunnel(r.Context(), def)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		status := http.StatusBadGateway
+		switch {
+		case strings.Contains(err.Error(), "already exists"):
+			status = http.StatusConflict
+		case strings.Contains(err.Error(), "not connected"):
+			status = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 

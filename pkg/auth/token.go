@@ -195,15 +195,29 @@ func (a *Auth) generateTeamToken(teamName string, role Role, expiry time.Duratio
 
 	now := time.Now()
 
-	// Determine the token version from the current team revoked version.
-	a.mu.RLock()
+	// Hold a.mu across reading RevokedVersion and updating the team record so
+	// a concurrent RevokeAllTeamTokens cannot interleave and invalidate a
+	// newly issued token (or lose the Tokens increment).
+	a.mu.Lock()
 	var tokenVersion int64
-	if info, teamErr := a.store.GetTeam(teamName); teamErr == nil {
+	info, teamErr := a.store.GetTeam(teamName)
+	switch {
+	case errors.Is(teamErr, ErrTeamNotFound):
+		tokenVersion = 1
+		info = &TeamInfo{
+			Name:      teamName,
+			CreatedAt: now,
+			Tokens:    1,
+		}
+		_ = a.store.SaveTeam(info)
+	case teamErr == nil:
 		tokenVersion = info.RevokedVersion + 1
-	} else {
+		info.Tokens++
+		_ = a.store.SaveTeam(info)
+	default:
 		tokenVersion = 1
 	}
-	a.mu.RUnlock()
+	a.mu.Unlock()
 
 	payload := tokenPayload{
 		TokenID:  tokenID,
@@ -232,25 +246,6 @@ func (a *Auth) generateTeamToken(teamName string, role Role, expiry time.Duratio
 
 	// Token format: <payload>.<signature>
 	token := payloadB64 + "." + sigB64
-
-	// Track team.
-	a.mu.Lock()
-	info, err := a.store.GetTeam(teamName)
-	switch {
-	case errors.Is(err, ErrTeamNotFound):
-		info = &TeamInfo{
-			Name:      teamName,
-			CreatedAt: now,
-			Tokens:    1,
-		}
-	case err == nil:
-		info.Tokens++
-	default:
-	}
-	if err == nil || errors.Is(err, ErrTeamNotFound) {
-		_ = a.store.SaveTeam(info)
-	}
-	a.mu.Unlock()
 
 	return token, nil
 }
@@ -284,25 +279,19 @@ func (a *Auth) ValidateToken(token string) (*Claims, error) {
 		return claims, nil
 	}
 
-	// If only simple mode is configured (no HMAC secret), reject unmatched tokens.
-	if len(a.config.AllowedTokens) > 0 && len(a.config.Secret) < 16 {
-		return nil, ErrInvalidToken
-	}
-
 	// OIDC JWT validation when configured and token looks like a JWT.
 	a.mu.RLock()
 	oidcValidator := a.oidc
 	a.mu.RUnlock()
 
 	if oidcValidator != nil && isJWT(token) {
-		claims, err := oidcValidator.ValidateToken(token)
-		if err == nil {
-			return claims, nil
-		}
-		// If the JWT is clearly invalid (not just an unknown token type), propagate the error.
-		if !errors.Is(err, ErrInvalidToken) {
-			return nil, err
-		}
+		return oidcValidator.ValidateToken(token)
+	}
+
+	// A simple-token authenticator may also validate OIDC, but must never
+	// fall back to HMAC verification with an absent signing key.
+	if len(a.config.Secret) < 16 {
+		return nil, ErrInvalidToken
 	}
 
 	// HMAC-signed token validation.

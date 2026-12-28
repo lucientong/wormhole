@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -1273,4 +1274,108 @@ func TestMux_Stress_BidirectionalSaturationDoesNotStallKeepAlive(t *testing.T) {
 
 	assert.False(t, clientMux.IsClosed(), "client mux must not have been killed by a spurious keep-alive timeout under load")
 	assert.False(t, serverMux.IsClosed(), "server mux must not have been killed by a spurious keep-alive timeout under load")
+}
+
+func TestMux_LateDataOnClosedStreamDroppedGracefully(t *testing.T) {
+	clientConn, serverConn := testConn()
+
+	cfg := DefaultMuxConfig()
+	cfg.KeepAliveInterval = 0
+
+	serverMux, err := Server(serverConn, cfg)
+	require.NoError(t, err)
+	defer serverMux.Close()
+
+	clientMux, err := Client(clientConn, cfg)
+	require.NoError(t, err)
+	defer clientMux.Close()
+
+	cs, err := clientMux.OpenStream()
+	require.NoError(t, err)
+	ss, err := serverMux.AcceptStream()
+	require.NoError(t, err)
+
+	// A fully closed stream must discard late frames.
+	require.NoError(t, ss.Close())
+
+	// Inject a late DATA frame directly from client for the same stream.
+	late := NewDataFrame(cs.ID(), []byte("late-bytes"))
+	require.NoError(t, clientMux.writeFrame(late))
+
+	time.Sleep(30 * time.Millisecond)
+
+	// Server mux must remain alive and healthy (not torn down by ErrStreamClosed).
+	assert.False(t, serverMux.IsClosed())
+	assert.False(t, clientMux.IsClosed())
+}
+
+func TestMux_HandleHandshake_ValidatesStreamIDAndParity(t *testing.T) {
+	serverMux := newBareTestMux()
+	serverMux.isClient = false
+	serverMux.acceptCh = make(chan *Stream, 4)
+
+	assert.ErrorIs(t, serverMux.handleHandshake(NewFrame(FrameHandshake, 0, nil)), ErrInvalidStreamID)
+	assert.ErrorIs(t, serverMux.handleHandshake(NewFrame(FrameHandshake, 2, nil)), ErrInvalidStreamID)
+	assert.NoError(t, serverMux.handleHandshake(NewFrame(FrameHandshake, 1, nil)))
+
+	clientMux := newBareTestMux()
+	clientMux.isClient = true
+	clientMux.acceptCh = make(chan *Stream, 4)
+
+	assert.ErrorIs(t, clientMux.handleHandshake(NewFrame(FrameHandshake, 0, nil)), ErrInvalidStreamID)
+	assert.ErrorIs(t, clientMux.handleHandshake(NewFrame(FrameHandshake, 1, nil)), ErrInvalidStreamID)
+	assert.NoError(t, clientMux.handleHandshake(NewFrame(FrameHandshake, 2, nil)))
+}
+
+func TestMux_NextStreamID_WraparoundSkipsZero(t *testing.T) {
+	client := &Mux{isClient: true, nextStreamID: 0xFFFFFFFF}
+	assert.Equal(t, uint32(0xFFFFFFFF), client.nextStreamIDLocked())
+	assert.Equal(t, uint32(1), client.nextStreamIDLocked())
+	assert.Equal(t, uint32(3), client.nextStreamIDLocked())
+
+	server := &Mux{isClient: false, nextStreamID: 0xFFFFFFFE}
+	assert.Equal(t, uint32(0xFFFFFFFE), server.nextStreamIDLocked())
+	assert.Equal(t, uint32(2), server.nextStreamIDLocked())
+	assert.Equal(t, uint32(4), server.nextStreamIDLocked())
+}
+
+func TestMux_WaitForPong_IgnoresStalePong(t *testing.T) {
+	c1, c2 := testConn()
+	defer c2.Close()
+	mux := newBareTestMux()
+	mux.conn = c1
+	mux.config.KeepAliveTimeout = 80 * time.Millisecond
+	mux.pongCh = make(chan uint32, 4)
+	mux.pongCh <- 1 // stale pong
+
+	start := time.Now()
+	ok := mux.waitForPong(2)
+	assert.False(t, ok, "stale pong must not satisfy wait for ping 2")
+	assert.GreaterOrEqual(t, time.Since(start), 60*time.Millisecond)
+	assert.True(t, mux.IsClosed())
+}
+
+func TestMux_WaitForPong_AcceptsExpectedAfterStale(t *testing.T) {
+	mux := newBareTestMux()
+	mux.config.KeepAliveTimeout = 500 * time.Millisecond
+	mux.pongCh = make(chan uint32, 4)
+	mux.pongCh <- 1 // stale
+	mux.pongCh <- 2 // expected
+
+	assert.True(t, mux.waitForPong(2))
+	assert.False(t, mux.IsClosed())
+}
+
+func TestQueuedDataDrainsNewHandshake(t *testing.T) {
+	mux := newBareTestMux()
+	var wire bytes.Buffer
+	mux.bw = bufio.NewWriter(&wire)
+	require.NoError(t, mux.sendHandshake(1))
+	require.NoError(t, mux.encodeQueuedData(NewDataFrame(1, []byte("first"))))
+	require.NoError(t, mux.bw.Flush())
+	for _, want := range []FrameType{FrameHandshake, FrameData} {
+		f, err := DecodeFrame(&wire)
+		require.NoError(t, err)
+		require.Equal(t, want, f.Type)
+	}
 }

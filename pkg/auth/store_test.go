@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,4 +148,26 @@ func TestMemoryStore_UpdateTeam(t *testing.T) {
 	// Verify update.
 	retrieved, _ := store.GetTeam("test-team")
 	assert.Equal(t, 10, retrieved.Tokens)
+}
+
+func TestMemoryStore_ConcurrentAccess(t *testing.T) {
+	store := NewMemoryStore()
+	defer store.Close()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				tok := fmt.Sprintf("tok-%d-%d", id, i)
+				_ = store.SaveRevokedToken(tok, time.Now().Add(-time.Second))
+				_, _ = store.IsTokenRevoked(tok)
+				_, _ = store.CleanupExpiredRevocations()
+				_ = store.SaveTeam(&TeamInfo{Name: fmt.Sprintf("team-%d", id), Tokens: i})
+				_, _ = store.GetTeam(fmt.Sprintf("team-%d", id))
+			}
+		}(g)
+	}
+	wg.Wait()
 }

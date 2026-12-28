@@ -4,9 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
 	"net"
+	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +22,14 @@ import (
 	"github.com/lucientong/wormhole/pkg/tunnel"
 	"github.com/lucientong/wormhole/pkg/version"
 	"github.com/rs/zerolog/log"
+)
+
+const (
+	defaultControlRPCTimeout = 15 * time.Second
+	maxControlResponseSize   = 64 * 1024
+	minReconnectInterval     = 100 * time.Millisecond
+	reconnectFlapGuard       = 30 * time.Second
+	localHealthProbeTimeout  = 300 * time.Millisecond
 )
 
 // RelayClient owns the control-plane connection to the wormhole server:
@@ -85,14 +99,18 @@ type relayClient struct {
 	connected          uint32
 	publicURL          string
 	tunnelID           string
+	tcpPort            uint32
 	sessionID          string // Server-assigned session ID (for reconnect awareness).
 	serverCapabilities []string
 
 	// Multi-tunnel state (populated after registration). Single-tunnel
 	// mode uses publicURL/tunnelID directly; multi-tunnel mode populates
-	// this map.
-	activeTunnels   map[string]*ActiveTunnel // name → active tunnel
-	activeTunnelsMu sync.RWMutex
+	// these maps. activeTunnelsByID mirrors activeTunnels keyed by TunnelID
+	// for O(1) ResolveLocalAddr lookups.
+	activeTunnels     map[string]*ActiveTunnel // name → active tunnel
+	activeTunnelsByID map[string]*ActiveTunnel // tunnelID → active tunnel
+	activeTunnelsMu   sync.RWMutex
+	singleTunnelMode  atomic.Bool
 
 	// activeStreams counts inbound streams currently being serviced by
 	// handleStream, bounded by config.MaxConcurrentStreams. Without
@@ -107,13 +125,14 @@ type relayClient struct {
 // counters; p2pStatus (optional) is read for the status banner only.
 func newRelayClient(config Config, forwarder localForwarder, stats statsRecorder, p2pStatus *p2p.Manager, closeCh <-chan struct{}, wg *sync.WaitGroup) *relayClient {
 	return &relayClient{
-		config:        config,
-		forwarder:     forwarder,
-		stats:         stats,
-		p2pStatus:     p2pStatus,
-		closeCh:       closeCh,
-		wg:            wg,
-		activeTunnels: make(map[string]*ActiveTunnel),
+		config:            config,
+		forwarder:         forwarder,
+		stats:             stats,
+		p2pStatus:         p2pStatus,
+		closeCh:           closeCh,
+		wg:                wg,
+		activeTunnels:     make(map[string]*ActiveTunnel),
+		activeTunnelsByID: make(map[string]*ActiveTunnel),
 	}
 }
 
@@ -129,9 +148,15 @@ func (r *relayClient) setNotificationHandler(fn func(ctx context.Context, relay 
 	r.onNotification = fn
 }
 
+func (r *relayClient) reconnectSettings() (time.Duration, time.Duration, float64) {
+	base := max(r.config.ReconnectInterval, minReconnectInterval)
+	return base, max(r.config.MaxReconnectInterval, base), max(r.config.ReconnectBackoff, 1.0)
+}
+
 // Run connects to the server with automatic reconnection.
 func (r *relayClient) Run(ctx context.Context) error {
-	interval := r.config.ReconnectInterval
+	baseInterval, maxInterval, backoff := r.reconnectSettings()
+	interval := baseInterval
 	attempts := 0
 
 	for {
@@ -153,26 +178,38 @@ func (r *relayClient) Run(ctx context.Context) error {
 
 			r.stats.addReconnect()
 
-			// Exponential backoff
+			// Exponential backoff with ±25% jitter using a stoppable timer.
+			jitter := 0.75 + rand.Float64()*0.5 // #nosec G404 -- non-crypto backoff jitter
+			wait := time.Duration(float64(interval) * jitter)
+			if wait < minReconnectInterval {
+				wait = minReconnectInterval
+			}
+			timer := time.NewTimer(wait)
 			select {
-			case <-time.After(interval):
-				interval = time.Duration(float64(interval) * r.config.ReconnectBackoff)
-				if interval > r.config.MaxReconnectInterval {
-					interval = r.config.MaxReconnectInterval
+			case <-timer.C:
+				interval = time.Duration(float64(interval) * backoff)
+				if interval > maxInterval {
+					interval = maxInterval
 				}
 			case <-ctx.Done():
+				timer.Stop()
 				return ctx.Err()
 			case <-r.closeCh:
+				timer.Stop()
 				return nil
 			}
 			continue
 		}
 
-		// Connected successfully
-		attempts = 0
-		interval = r.config.ReconnectInterval
-
+		connectedAt := time.Now()
 		r.handleConnection(ctx)
+
+		// Flap guard: only reset backoff and attempt counter if the session
+		// stayed up longer than reconnectFlapGuard.
+		if time.Since(connectedAt) > reconnectFlapGuard {
+			attempts = 0
+			interval = baseInterval
+		}
 
 		// Connection lost, will reconnect
 		log.Warn().
@@ -215,21 +252,35 @@ func (r *relayClient) connect(ctx context.Context) error {
 		return fmt.Errorf("create mux: %w", err)
 	}
 
+	clearConn := func() {
+		r.mu.Lock()
+		if r.mux == mux {
+			r.mux = nil
+		}
+		if r.conn == conn {
+			r.conn = nil
+		}
+		r.mu.Unlock()
+		_ = mux.Close()
+		_ = conn.Close()
+	}
+
+	// Install mux so auth/register RPCs can open streams, but keep
+	// connected=0 until auth and registration both succeed.
 	r.mu.Lock()
 	r.conn = conn
 	r.mux = mux
+	r.serverCapabilities = nil
+	token := r.config.Token
+	hasMultiTunnels := len(r.config.Tunnels) > 0
 	r.mu.Unlock()
-	r.stats.setConnectionTime(time.Now())
-
-	atomic.StoreUint32(&r.connected, 1)
 
 	log.Info().Str("server", r.config.ServerAddr).Msg("Connected to server")
 
-	// Phase 5: Authenticate if token is provided.
-	if r.config.Token != "" {
+	// Authenticate if token is provided.
+	if token != "" {
 		if err := r.authenticateWithRefresh(ctx); err != nil {
-			_ = mux.Close()
-			_ = conn.Close()
+			clearConn()
 			return fmt.Errorf("authenticate: %w", err)
 		}
 	}
@@ -238,24 +289,26 @@ func (r *relayClient) connect(ctx context.Context) error {
 	// of its own — it only needs the control connection to exchange P2P
 	// signaling with the server, so tunnel registration is skipped entirely.
 	if r.config.ConnectTarget != "" {
+		r.stats.setConnectionTime(time.Now())
+		atomic.StoreUint32(&r.connected, 1)
 		return nil
 	}
 
 	// Register tunnel(s).
-	if len(r.config.Tunnels) > 0 {
+	if hasMultiTunnels {
 		if err := r.registerAllTunnels(ctx); err != nil {
-			_ = mux.Close()
-			_ = conn.Close()
+			clearConn()
 			return fmt.Errorf("register tunnels: %w", err)
 		}
 	} else {
 		if err := r.registerTunnel(ctx); err != nil {
-			_ = mux.Close()
-			_ = conn.Close()
+			clearConn()
 			return fmt.Errorf("register tunnel: %w", err)
 		}
 	}
 
+	r.stats.setConnectionTime(time.Now())
+	atomic.StoreUint32(&r.connected, 1)
 	return nil
 }
 
@@ -315,12 +368,20 @@ func (r *relayClient) ServerSupports(name string) bool {
 	return false
 }
 
+// Unlike existing optional features, reuse requires explicit support. An
+// older server would pass the internal response header through to its users.
+func (r *relayClient) supportsHTTPReuse() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.serverCapabilities, proto.HTTPStreamReuse)
+}
+
 // capabilities returns the set of optional protocol features this client
 // build actually supports/wants, advertised to the server via
 // AuthRequest.Capabilities. "multi-tunnel" is unconditional;
 // "p2p" reflects whether P2P is enabled in this client's config.
 func (r *relayClient) capabilities() []string {
-	caps := []string{"multi-tunnel"}
+	caps := []string{"multi-tunnel", proto.HTTPStreamReuse}
 	if r.config.P2PEnabled {
 		caps = append(caps, "p2p")
 	}
@@ -352,51 +413,80 @@ func (r *relayClient) authenticateWithRefresh(ctx context.Context) error {
 	return r.authenticate(ctx)
 }
 
-// authenticate sends an AuthRequest to the server and validates the response.
-func (r *relayClient) authenticate(ctx context.Context) error {
+// doControlRPC opens a control stream, writes req, and reads a single control
+// message response up to maxControlResponseSize with a hard deadline.
+func (r *relayClient) doControlRPC(ctx context.Context, timeout time.Duration, req *proto.ControlMessage) (*proto.ControlMessage, error) {
 	r.mu.Lock()
 	mux := r.mux
 	r.mu.Unlock()
 
-	if mux == nil {
-		return fmt.Errorf("not connected")
+	if mux == nil || mux.IsClosed() {
+		return nil, fmt.Errorf("not connected")
 	}
 
-	// Open auth stream.
-	stream, err := mux.OpenStreamContext(ctx)
+	if timeout <= 0 {
+		timeout = defaultControlRPCTimeout
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stream, err := mux.OpenStreamContext(rpcCtx)
 	if err != nil {
-		return fmt.Errorf("open auth stream: %w", err)
+		return nil, fmt.Errorf("open stream: %w", err)
 	}
 	defer stream.Close()
 
-	// Set timeout for auth handshake.
-	if deadlineErr := stream.SetDeadline(time.Now().Add(10 * time.Second)); deadlineErr != nil {
-		return fmt.Errorf("set auth deadline: %w", deadlineErr)
+	if deadlineErr := stream.SetDeadline(time.Now().Add(timeout)); deadlineErr != nil {
+		return nil, fmt.Errorf("set deadline: %w", deadlineErr)
 	}
 
-	// Send auth request, advertising this client's real feature set
-	// rather than leaving Capabilities empty.
-	req := proto.NewAuthRequest(r.config.Token, version.Short(), r.config.Subdomain)
-	req.AuthRequest.Capabilities = r.capabilities()
 	data, err := req.Encode()
 	if err != nil {
-		return fmt.Errorf("encode auth request: %w", err)
+		return nil, fmt.Errorf("encode request: %w", err)
 	}
 
-	if _, writeErr := stream.WriteContext(ctx, data); writeErr != nil {
-		return fmt.Errorf("write auth request: %w", writeErr)
+	if _, writeErr := stream.WriteContext(rpcCtx, data); writeErr != nil {
+		return nil, fmt.Errorf("write request: %w", writeErr)
 	}
 
-	// Read auth response.
-	buf := make([]byte, 4096)
-	n, err := stream.ReadContext(ctx, buf)
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 4096)
+	for {
+		n, readErr := stream.ReadContext(rpcCtx, tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if len(buf) > maxControlResponseSize {
+				return nil, fmt.Errorf("control response exceeded %d bytes", maxControlResponseSize)
+			}
+			// Decode eagerly so single-read raw responses return without
+			// blocking for EOF, while multi-chunk responses keep reading.
+			if msg, decErr := proto.DecodeControlMessage(buf); decErr == nil {
+				return msg, nil
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && len(buf) > 0 {
+				return proto.DecodeControlMessage(buf)
+			}
+			return nil, fmt.Errorf("read response: %w", readErr)
+		}
+	}
+}
+
+// authenticate sends an AuthRequest to the server and validates the response.
+func (r *relayClient) authenticate(ctx context.Context) error {
+	r.mu.Lock()
+	token := r.config.Token
+	subdomain := r.config.Subdomain
+	r.mu.Unlock()
+
+	req := proto.NewAuthRequest(token, version.Short(), subdomain)
+	req.AuthRequest.Capabilities = r.capabilities()
+
+	msg, err := r.doControlRPC(ctx, 10*time.Second, req)
 	if err != nil {
-		return fmt.Errorf("read auth response: %w", err)
-	}
-
-	msg, err := proto.DecodeControlMessage(buf[:n])
-	if err != nil {
-		return fmt.Errorf("decode auth response: %w", err)
+		return err
 	}
 
 	if msg.AuthResponse == nil {
@@ -408,26 +498,13 @@ func (r *relayClient) authenticate(ctx context.Context) error {
 		return fmt.Errorf("server rejected authentication: %s", resp.Error)
 	}
 
-	// Use subdomain from auth response if provided.
-	if resp.Subdomain != "" {
-		r.mu.Lock()
-		r.config.Subdomain = resp.Subdomain
-		r.mu.Unlock()
-	}
-
-	// Save session ID for reconnect awareness.
-	if resp.SessionID != "" {
-		r.mu.Lock()
-		r.sessionID = resp.SessionID
-		r.mu.Unlock()
-	}
-
-	// Remember what the server actually supports so optional
-	// behavior, like attempting a P2P offer, can be gated on it instead
-	// of assumed. An empty list means an older server that predates this
-	// field — treated as "unknown", not "supports nothing" (see
-	// ServerSupports).
 	r.mu.Lock()
+	if resp.Subdomain != "" {
+		r.config.Subdomain = resp.Subdomain
+	}
+	if resp.SessionID != "" {
+		r.sessionID = resp.SessionID
+	}
 	r.serverCapabilities = resp.Capabilities
 	r.mu.Unlock()
 
@@ -440,48 +517,76 @@ func (r *relayClient) authenticate(ctx context.Context) error {
 	return nil
 }
 
+// extractSubdomainFromURL derives a subdomain label from a registered HTTP(S)
+// public URL (e.g. "https://abc123.example.com" -> "abc123").
+func extractSubdomainFromURL(publicURL string) string {
+	u, err := url.Parse(publicURL)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme != protocolHTTP && u.Scheme != protocolHTTPS {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[0]
+}
+
+// localEndpointDisplay formats the local target URL with an accurate scheme.
+func localEndpointDisplay(protocol proto.Protocol, host string, port int) string {
+	if host == "" {
+		host = defaultLocalHost
+	}
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	switch protocol {
+	case proto.ProtocolTCP:
+		return "tcp://" + addr
+	case proto.ProtocolHTTPS:
+		return "https://" + addr
+	default:
+		return "http://" + addr
+	}
+}
+
+// probeLocalService performs a fast best-effort TCP dial check so users get a
+// friendly warning if they haven't started their local service yet.
+func probeLocalService(ctx context.Context, host string, port int) bool {
+	if port <= 0 {
+		return false
+	}
+	if host == "" {
+		host = defaultLocalHost
+	}
+	conn, err := (&net.Dialer{Timeout: localHealthProbeTimeout}).DialContext(ctx, protocolTCP, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 // registerTunnel registers a tunnel with the server.
 func (r *relayClient) registerTunnel(ctx context.Context) error {
-	r.mu.Lock()
-	mux := r.mux
-	r.mu.Unlock()
-
-	if mux == nil {
-		return fmt.Errorf("not connected")
-	}
-
-	// Open control stream
-	stream, err := mux.OpenStreamContext(ctx)
-	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
-	}
-	defer stream.Close()
-
-	// Send register request
 	if r.config.LocalPort < 0 || r.config.LocalPort > 65535 {
 		return fmt.Errorf("invalid local port: %d", r.config.LocalPort)
 	}
+
+	r.mu.Lock()
+	subdomain := r.config.Subdomain
+	r.mu.Unlock()
+
 	p := parseProtocol(r.config.Protocol)
-	req := proto.NewRegisterRequest(uint32(r.config.LocalPort), p, r.config.Subdomain, r.config.Hostname, r.config.PathPrefix) // #nosec G115
-	data, err := req.Encode()
-	if err != nil {
-		return fmt.Errorf("encode request: %w", err)
-	}
+	req := proto.NewRegisterRequest(uint32(r.config.LocalPort), p, subdomain, r.config.Hostname, r.config.PathPrefix) // #nosec G115
 
-	if _, writeErr := stream.WriteContext(ctx, data); writeErr != nil {
-		return fmt.Errorf("write request: %w", writeErr)
-	}
-
-	// Read response
-	buf := make([]byte, 4096)
-	n, err := stream.ReadContext(ctx, buf)
+	msg, err := r.doControlRPC(ctx, defaultControlRPCTimeout, req)
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
-	}
-
-	msg, err := proto.DecodeControlMessage(buf[:n])
-	if err != nil {
-		return fmt.Errorf("decode response: %w", err)
+		return err
 	}
 
 	if msg.RegisterResponse == nil {
@@ -496,17 +601,34 @@ func (r *relayClient) registerTunnel(ctx context.Context) error {
 	r.mu.Lock()
 	r.tunnelID = resp.TunnelID
 	r.publicURL = resp.PublicURL
+	r.tcpPort = resp.TCPPort
+	// Persist server-assigned random subdomain so reconnect preserves the URL.
+	if r.config.Subdomain == "" && r.config.Hostname == "" && p != proto.ProtocolTCP {
+		if assigned := extractSubdomainFromURL(resp.PublicURL); assigned != "" {
+			r.config.Subdomain = assigned
+		}
+	}
 	r.mu.Unlock()
+	r.singleTunnelMode.Store(true)
 
 	log.Info().
 		Str("tunnel_id", resp.TunnelID).
 		Str("public_url", resp.PublicURL).
 		Msg("Tunnel registered")
 
+	r.printTunnelBanner(ctx, p, resp.PublicURL)
+	return nil
+}
+
+func (r *relayClient) printTunnelBanner(ctx context.Context, p proto.Protocol, publicURL string) {
+	localDisplay := localEndpointDisplay(p, r.config.LocalHost, r.config.LocalPort)
 	fmt.Printf("\n")
 	fmt.Printf("  🕳️  Wormhole is ready!\n")
 	fmt.Printf("\n")
-	fmt.Printf("  Forwarding:   %s -> http://%s:%d\n", resp.PublicURL, r.config.LocalHost, r.config.LocalPort)
+	fmt.Printf("  Forwarding:   %s -> %s\n", publicURL, localDisplay)
+	if !probeLocalService(ctx, r.config.LocalHost, r.config.LocalPort) {
+		fmt.Printf("  Warning:      ⚠️  No service detected on %s yet\n", localDisplay)
+	}
 	fmt.Printf("  Version:      %s\n", version.Short())
 	switch {
 	case r.p2pStatus != nil && r.p2pStatus.NATInfo() != nil:
@@ -526,23 +648,29 @@ func (r *relayClient) registerTunnel(ctx context.Context) error {
 		fmt.Printf("  P2P:          Disabled\n")
 	}
 	fmt.Printf("\n")
-	fmt.Printf("  Tip: Run 'wormhole nat-check' for detailed NAT diagnostics\n")
-	fmt.Printf("\n")
+	if r.config.P2PEnabled {
+		fmt.Printf("  Tip: Run 'wormhole nat-check' for detailed NAT diagnostics\n")
+		fmt.Printf("\n")
+	}
 	fmt.Printf("  Press Ctrl+C to stop\n")
 	fmt.Printf("\n")
-
-	return nil
 }
 
 // registerAllTunnels registers all tunnels from Config.Tunnels.
 // It is used in multi-tunnel (config file) mode.
 func (r *relayClient) registerAllTunnels(ctx context.Context) error {
+	r.mu.Lock()
+	defs := make([]TunnelDef, len(r.config.Tunnels))
+	copy(defs, r.config.Tunnels)
+	r.mu.Unlock()
+
+	r.singleTunnelMode.Store(false)
 	r.activeTunnelsMu.Lock()
-	// Reset active tunnels map for this connection cycle.
-	r.activeTunnels = make(map[string]*ActiveTunnel, len(r.config.Tunnels))
+	r.activeTunnels = make(map[string]*ActiveTunnel, len(defs))
+	r.activeTunnelsByID = make(map[string]*ActiveTunnel, len(defs))
 	r.activeTunnelsMu.Unlock()
 
-	for _, def := range r.config.Tunnels {
+	for _, def := range defs {
 		at, err := r.registerOneTunnel(ctx, def)
 		if err != nil {
 			log.Error().Err(err).Str("tunnel", def.Name).Msg("Failed to register tunnel")
@@ -550,6 +678,9 @@ func (r *relayClient) registerAllTunnels(ctx context.Context) error {
 		}
 		r.activeTunnelsMu.Lock()
 		r.activeTunnels[def.Name] = at
+		if at.TunnelID != "" {
+			r.activeTunnelsByID[at.TunnelID] = at
+		}
 		r.activeTunnelsMu.Unlock()
 	}
 
@@ -561,49 +692,22 @@ func (r *relayClient) registerAllTunnels(ctx context.Context) error {
 		return fmt.Errorf("all tunnel registrations failed")
 	}
 
-	r.printMultiTunnelBanner()
+	r.printMultiTunnelBanner(ctx)
 	return nil
 }
 
 // registerOneTunnel registers a single tunnel definition and returns its state.
 func (r *relayClient) registerOneTunnel(ctx context.Context, def TunnelDef) (*ActiveTunnel, error) {
-	r.mu.Lock()
-	mux := r.mux
-	r.mu.Unlock()
-
-	if mux == nil {
-		return nil, fmt.Errorf("not connected")
-	}
-
-	stream, err := mux.OpenStreamContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("open stream: %w", err)
-	}
-	defer stream.Close()
-
 	if def.LocalPort < 0 || def.LocalPort > 65535 {
 		return nil, fmt.Errorf("invalid local port: %d", def.LocalPort)
 	}
 
 	p := parseProtocol(def.Protocol)
 	req := proto.NewRegisterRequest(uint32(def.LocalPort), p, def.Subdomain, def.Hostname, def.PathPrefix) // #nosec G115
-	data, err := req.Encode()
-	if err != nil {
-		return nil, fmt.Errorf("encode request: %w", err)
-	}
-	if _, writeErr := stream.WriteContext(ctx, data); writeErr != nil {
-		return nil, fmt.Errorf("write request: %w", writeErr)
-	}
 
-	buf := make([]byte, 4096)
-	n, err := stream.ReadContext(ctx, buf)
+	msg, err := r.doControlRPC(ctx, defaultControlRPCTimeout, req)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-
-	msg, err := proto.DecodeControlMessage(buf[:n])
-	if err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
+		return nil, err
 	}
 	if msg.RegisterResponse == nil {
 		return nil, fmt.Errorf("unexpected response type")
@@ -629,16 +733,31 @@ func (r *relayClient) registerOneTunnel(ctx context.Context, def TunnelDef) (*Ac
 	}, nil
 }
 
-// printMultiTunnelBanner prints a startup banner listing all active tunnels.
-func (r *relayClient) printMultiTunnelBanner() {
+// printMultiTunnelBanner prints a startup banner listing all active tunnels
+// sorted alphabetically by name.
+func (r *relayClient) printMultiTunnelBanner(ctx context.Context) {
 	r.activeTunnelsMu.RLock()
-	defer r.activeTunnelsMu.RUnlock()
+	names := make([]string, 0, len(r.activeTunnels))
+	snapshot := make(map[string]*ActiveTunnel, len(r.activeTunnels))
+	for name, at := range r.activeTunnels {
+		names = append(names, name)
+		snapshot[name] = at
+	}
+	r.activeTunnelsMu.RUnlock()
+
+	slices.Sort(names)
 
 	fmt.Printf("\n")
-	fmt.Printf("  🕳️  Wormhole is ready! (%d tunnel(s) active)\n", len(r.activeTunnels))
+	fmt.Printf("  🕳️  Wormhole is ready! (%d tunnel(s) active)\n", len(names))
 	fmt.Printf("\n")
-	for name, at := range r.activeTunnels {
-		fmt.Printf("  %-12s %s  →  %s:%d\n", name+":", at.PublicURL, at.Def.LocalHost, at.Def.LocalPort)
+	for _, name := range names {
+		at := snapshot[name]
+		localDisplay := localEndpointDisplay(parseProtocol(at.Def.Protocol), at.Def.LocalHost, at.Def.LocalPort)
+		warn := ""
+		if !probeLocalService(ctx, at.Def.LocalHost, at.Def.LocalPort) {
+			warn = "  ⚠️  not listening yet"
+		}
+		fmt.Printf("  %-12s %s  →  %s%s\n", name+":", at.PublicURL, localDisplay, warn)
 	}
 	fmt.Printf("\n  Press Ctrl+C to stop\n\n")
 }
@@ -646,15 +765,15 @@ func (r *relayClient) printMultiTunnelBanner() {
 // ListActiveTunnels returns a copy of the currently active tunnels.
 func (r *relayClient) ListActiveTunnels() []ActiveTunnel {
 	r.activeTunnelsMu.RLock()
-	defer r.activeTunnelsMu.RUnlock()
-
 	out := make([]ActiveTunnel, 0, len(r.activeTunnels))
 	for _, at := range r.activeTunnels {
 		out = append(out, *at)
 	}
+	r.activeTunnelsMu.RUnlock()
+
 	// In single-tunnel mode also expose the main tunnel.
 	r.mu.Lock()
-	tunnelID, publicURL := r.tunnelID, r.publicURL
+	tunnelID, publicURL, tcpPort := r.tunnelID, r.publicURL, r.tcpPort
 	r.mu.Unlock()
 	if len(out) == 0 && tunnelID != "" {
 		out = append(out, ActiveTunnel{
@@ -666,22 +785,54 @@ func (r *relayClient) ListActiveTunnels() []ActiveTunnel {
 			},
 			TunnelID:  tunnelID,
 			PublicURL: publicURL,
+			TCPPort:   tcpPort,
 		})
 	}
 	return out
 }
 
+// tunnelDefEqual compares two TunnelDef entries, treating empty LocalHost and
+// empty Protocol as equivalent to their canonical defaults so unchanged tunnels
+// are not spuriously closed and re-registered on reload.
+func tunnelDefEqual(a, b TunnelDef) bool {
+	normHost := func(h string) string {
+		if h == "" {
+			return defaultLocalHost
+		}
+		return h
+	}
+	normProto := func(p string) string {
+		if p == "" {
+			return protocolHTTP
+		}
+		return strings.ToLower(p)
+	}
+	return a.Name == b.Name &&
+		a.LocalPort == b.LocalPort &&
+		normHost(a.LocalHost) == normHost(b.LocalHost) &&
+		normProto(a.Protocol) == normProto(b.Protocol) &&
+		a.Subdomain == b.Subdomain &&
+		a.Hostname == b.Hostname &&
+		a.PathPrefix == b.PathPrefix
+}
+
 // ReloadTunnels updates the active tunnel set based on a new list of definitions.
-// New tunnels are registered; removed tunnels are closed via CloseRequest.
-// This is designed to be called when a SIGHUP reloads the config file.
+// New tunnels are registered, removed tunnels are closed via CloseRequest, and
+// modified tunnels are closed and re-registered. The updated definitions are
+// synced back to r.config.Tunnels so future reconnects preserve the reloaded set.
 func (r *relayClient) ReloadTunnels(ctx context.Context, newDefs []TunnelDef) {
 	r.mu.Lock()
 	mux := r.mux
+	// Persist the new desired tunnel set even while disconnected so the next
+	// reconnect uses it.
+	r.config.Tunnels = slices.Clone(newDefs)
 	r.mu.Unlock()
 	if mux == nil || mux.IsClosed() {
-		log.Warn().Msg("ReloadTunnels: not connected, skipping")
+		log.Warn().Msg("ReloadTunnels: saved configuration for reconnect")
 		return
 	}
+
+	r.singleTunnelMode.Store(false)
 
 	r.activeTunnelsMu.RLock()
 	current := make(map[string]*ActiveTunnel, len(r.activeTunnels))
@@ -695,20 +846,34 @@ func (r *relayClient) ReloadTunnels(ctx context.Context, newDefs []TunnelDef) {
 		newSet[d.Name] = d
 	}
 
-	// Close tunnels that are no longer in the new config.
+	// Close tunnels that were removed or modified.
 	for name, at := range current {
-		if _, exists := newSet[name]; !exists {
+		newDef, exists := newSet[name]
+		if !exists {
 			log.Info().Str("tunnel", name).Msg("Closing removed tunnel")
 			if err := r.CloseTunnel(ctx, at.TunnelID, "config reload"); err != nil {
 				log.Warn().Err(err).Str("tunnel", name).Msg("Failed to close removed tunnel")
 			}
 			r.activeTunnelsMu.Lock()
 			delete(r.activeTunnels, name)
+			delete(r.activeTunnelsByID, at.TunnelID)
 			r.activeTunnelsMu.Unlock()
+			continue
+		}
+		if !tunnelDefEqual(at.Def, newDef) {
+			log.Info().Str("tunnel", name).Msg("Re-registering modified tunnel from config reload")
+			if err := r.CloseTunnel(ctx, at.TunnelID, "config reload (modified)"); err != nil {
+				log.Warn().Err(err).Str("tunnel", name).Msg("Failed to close modified tunnel")
+			}
+			r.activeTunnelsMu.Lock()
+			delete(r.activeTunnels, name)
+			delete(r.activeTunnelsByID, at.TunnelID)
+			r.activeTunnelsMu.Unlock()
+			delete(current, name)
 		}
 	}
 
-	// Register tunnels that are new.
+	// Register tunnels that are new or were removed above for modification.
 	for name, def := range newSet {
 		if _, exists := current[name]; !exists {
 			log.Info().Str("tunnel", name).Msg("Registering new tunnel from config reload")
@@ -719,17 +884,17 @@ func (r *relayClient) ReloadTunnels(ctx context.Context, newDefs []TunnelDef) {
 			}
 			r.activeTunnelsMu.Lock()
 			r.activeTunnels[name] = at
+			if at.TunnelID != "" {
+				r.activeTunnelsByID[at.TunnelID] = at
+			}
 			r.activeTunnelsMu.Unlock()
 		}
 	}
 }
 
 // CreateTunnel registers a single new tunnel on an already-connected
-// client and adds it to the active tunnel set, for imperative
-// tunnel management via the control API (`wormhole tunnels create`) as a
-// complement to the declarative config-file + SIGHUP reload path
-// (ReloadTunnels). Returns an error if a tunnel with the same name is
-// already active or if registration fails.
+// client and adds it to the active tunnel set (and r.config.Tunnels so
+// reconnects preserve dynamically created tunnels).
 func (r *relayClient) CreateTunnel(ctx context.Context, def TunnelDef) (*ActiveTunnel, error) {
 	r.activeTunnelsMu.RLock()
 	_, exists := r.activeTunnels[def.Name]
@@ -743,19 +908,39 @@ func (r *relayClient) CreateTunnel(ctx context.Context, def TunnelDef) (*ActiveT
 		return nil, err
 	}
 
+	r.singleTunnelMode.Store(false)
 	r.activeTunnelsMu.Lock()
 	if r.activeTunnels == nil {
 		r.activeTunnels = make(map[string]*ActiveTunnel, 1)
 	}
+	if r.activeTunnelsByID == nil {
+		r.activeTunnelsByID = make(map[string]*ActiveTunnel, 1)
+	}
 	r.activeTunnels[def.Name] = at
+	if at.TunnelID != "" {
+		r.activeTunnelsByID[at.TunnelID] = at
+	}
 	r.activeTunnelsMu.Unlock()
+
+	r.mu.Lock()
+	found := false
+	for i := range r.config.Tunnels {
+		if r.config.Tunnels[i].Name == def.Name {
+			r.config.Tunnels[i] = def
+			found = true
+			break
+		}
+	}
+	if !found {
+		r.config.Tunnels = append(r.config.Tunnels, def)
+	}
+	r.mu.Unlock()
 
 	return at, nil
 }
 
-// DeleteTunnel closes and removes a single active tunnel by name,
-// the imperative counterpart to CreateTunnel. Returns an error if no
-// tunnel with that name is currently active.
+// DeleteTunnel closes and removes a single active tunnel by name (and removes
+// it from r.config.Tunnels so reconnects do not re-register it).
 func (r *relayClient) DeleteTunnel(ctx context.Context, name string) error {
 	r.activeTunnelsMu.RLock()
 	at, exists := r.activeTunnels[name]
@@ -770,7 +955,18 @@ func (r *relayClient) DeleteTunnel(ctx context.Context, name string) error {
 
 	r.activeTunnelsMu.Lock()
 	delete(r.activeTunnels, name)
+	delete(r.activeTunnelsByID, at.TunnelID)
 	r.activeTunnelsMu.Unlock()
+
+	r.mu.Lock()
+	filtered := r.config.Tunnels[:0]
+	for _, d := range r.config.Tunnels {
+		if d.Name != name {
+			filtered = append(filtered, d)
+		}
+	}
+	r.config.Tunnels = filtered
+	r.mu.Unlock()
 
 	return nil
 }
@@ -892,7 +1088,9 @@ func (r *relayClient) acceptStreams(ctx context.Context) {
 			continue
 		}
 
+		r.wg.Add(1)
 		go func() {
+			defer r.wg.Done()
 			defer atomic.AddInt32(&r.activeStreams, -1)
 			r.handleStream(ctx, stream)
 		}()
@@ -970,24 +1168,31 @@ func (r *relayClient) handleStream(ctx context.Context, stream *tunnel.Stream) {
 }
 
 // ResolveLocalAddr returns the local host/port that a given stream request
-// should be forwarded to. In multi-tunnel mode, the server tags each
-// StreamRequest with the TunnelID of the tunnel it matched (see
-// ProxyService.resolveTunnelID server-side); we look that ID up in
-// activeTunnels to find the corresponding ActiveTunnel.Def. When the
-// TunnelID is empty or unknown (single-tunnel/legacy mode, or a transient
-// mismatch during reconnection), fall back to the top-level config's
-// LocalHost/LocalPort so existing single-tunnel behavior is preserved.
+// should be forwarded to. Single-tunnel mode uses a lock-free fast path;
+// multi-tunnel mode performs an O(1) lookup in activeTunnelsByID.
 func (r *relayClient) ResolveLocalAddr(tunnelID string) (host string, port int) {
-	if tunnelID != "" {
+	if tunnelID != "" && !r.singleTunnelMode.Load() {
 		r.activeTunnelsMu.RLock()
-		for _, at := range r.activeTunnels {
-			if at.TunnelID == tunnelID {
-				host, port = at.Def.LocalHost, at.Def.LocalPort
-				r.activeTunnelsMu.RUnlock()
-				if host == "" {
-					host = defaultLocalHost
+		if at, ok := r.activeTunnelsByID[tunnelID]; ok {
+			host, port = at.Def.LocalHost, at.Def.LocalPort
+			r.activeTunnelsMu.RUnlock()
+			if host == "" {
+				host = defaultLocalHost
+			}
+			return host, port
+		}
+		// Fallback scan only if a caller mutated activeTunnels directly
+		// without going through registerAllTunnels/CreateTunnel/ReloadTunnels.
+		if len(r.activeTunnelsByID) != len(r.activeTunnels) {
+			for _, at := range r.activeTunnels {
+				if at.TunnelID == tunnelID {
+					host, port = at.Def.LocalHost, at.Def.LocalPort
+					r.activeTunnelsMu.RUnlock()
+					if host == "" {
+						host = defaultLocalHost
+					}
+					return host, port
 				}
-				return host, port
 			}
 		}
 		r.activeTunnelsMu.RUnlock()
@@ -1017,6 +1222,10 @@ const maxConsecutiveHeartbeatFailures = 3
 // handleConnection blocks on wg.Wait(), which includes this loop.
 func (r *relayClient) heartbeatLoop(ctx context.Context) {
 	defer r.wg.Done()
+
+	if r.config.HeartbeatInterval <= 0 {
+		return
+	}
 
 	r.mu.Lock()
 	mux := r.mux
@@ -1061,50 +1270,16 @@ func (r *relayClient) heartbeatLoop(ctx context.Context) {
 	}
 }
 
-// sendPing sends a ping to the server.
+// sendPing sends a ping to the server and validates the echoed PingID.
 func (r *relayClient) sendPing(ctx context.Context, pingID uint64) error {
-	r.mu.Lock()
-	mux := r.mux
-	r.mu.Unlock()
-
-	if mux == nil {
-		return fmt.Errorf("not connected")
+	timeout := r.config.HeartbeatTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
 
-	stream, err := mux.OpenStreamContext(ctx)
+	msg, err := r.doControlRPC(ctx, timeout, proto.NewPingRequest(pingID))
 	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
-	}
-	defer stream.Close()
-
-	req := proto.NewPingRequest(pingID)
-	data, err := req.Encode()
-	if err != nil {
-		return fmt.Errorf("encode ping: %w", err)
-	}
-
-	if deadlineErr := stream.SetDeadline(time.Now().Add(r.config.HeartbeatTimeout)); deadlineErr != nil {
-		return fmt.Errorf("set deadline: %w", deadlineErr)
-	}
-
-	if _, writeErr := stream.WriteContext(ctx, data); writeErr != nil {
-		return fmt.Errorf("write ping: %w", writeErr)
-	}
-
-	// Read pong. The mux's own keep-alive already matches ping/pong IDs at
-	// the frame level; this application-level heartbeat must do the same
-	// rather than treating any 256 bytes read as success — e.g. a stale
-	// response from an earlier, timed-out ping could otherwise be
-	// misread as confirming this one.
-	buf := make([]byte, 256)
-	n, err := stream.ReadContext(ctx, buf)
-	if err != nil {
-		return fmt.Errorf("read pong: %w", err)
-	}
-
-	msg, err := proto.DecodeControlMessage(buf[:n])
-	if err != nil {
-		return fmt.Errorf("decode pong: %w", err)
+		return err
 	}
 	if msg.PingResponse == nil {
 		return fmt.Errorf("unexpected pong message type: %d", msg.Type)
@@ -1112,112 +1287,34 @@ func (r *relayClient) sendPing(ctx context.Context, pingID uint64) error {
 	if msg.PingResponse.PingID != pingID {
 		return fmt.Errorf("pong ID mismatch: sent %d, got %d", pingID, msg.PingResponse.PingID)
 	}
-
 	return nil
 }
 
 // RequestStats sends a StatsRequest to the server and returns the session statistics.
 func (r *relayClient) RequestStats(ctx context.Context) (*proto.StatsResponse, error) {
 	r.mu.Lock()
-	mux := r.mux
 	sessionID := r.sessionID
 	r.mu.Unlock()
 
-	if mux == nil || mux.IsClosed() {
-		return nil, fmt.Errorf("not connected")
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	stream, err := mux.OpenStreamContext(ctx)
+	msg, err := r.doControlRPC(ctx, 10*time.Second, proto.NewStatsRequest(sessionID))
 	if err != nil {
-		return nil, fmt.Errorf("open stream: %w", err)
+		return nil, err
 	}
-	defer stream.Close()
-
-	if deadlineErr := stream.SetDeadline(time.Now().Add(10 * time.Second)); deadlineErr != nil {
-		return nil, fmt.Errorf("set deadline: %w", deadlineErr)
-	}
-
-	req := proto.NewStatsRequest(sessionID)
-	data, err := req.Encode()
-	if err != nil {
-		return nil, fmt.Errorf("encode stats request: %w", err)
-	}
-
-	if _, writeErr := stream.WriteContext(ctx, data); writeErr != nil {
-		return nil, fmt.Errorf("write stats request: %w", writeErr)
-	}
-
-	// Read response.
-	buf := make([]byte, 4096)
-	n, err := stream.ReadContext(ctx, buf)
-	if err != nil {
-		return nil, fmt.Errorf("read stats response: %w", err)
-	}
-
-	msg, err := proto.DecodeControlMessage(buf[:n])
-	if err != nil {
-		return nil, fmt.Errorf("decode stats response: %w", err)
-	}
-
 	if msg.StatsResponse == nil {
 		return nil, fmt.Errorf("unexpected response type (expected stats response)")
 	}
-
 	return msg.StatsResponse, nil
 }
 
 // CloseTunnel sends a CloseRequest to the server to gracefully close a tunnel.
 func (r *relayClient) CloseTunnel(ctx context.Context, tunnelID, reason string) error {
-	r.mu.Lock()
-	mux := r.mux
-	r.mu.Unlock()
-
-	if mux == nil || mux.IsClosed() {
-		return fmt.Errorf("not connected")
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	stream, err := mux.OpenStreamContext(ctx)
+	msg, err := r.doControlRPC(ctx, 10*time.Second, proto.NewCloseRequest(tunnelID, reason))
 	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
+		return err
 	}
-	defer stream.Close()
-
-	if deadlineErr := stream.SetDeadline(time.Now().Add(10 * time.Second)); deadlineErr != nil {
-		return fmt.Errorf("set deadline: %w", deadlineErr)
-	}
-
-	req := proto.NewCloseRequest(tunnelID, reason)
-	data, err := req.Encode()
-	if err != nil {
-		return fmt.Errorf("encode close request: %w", err)
-	}
-
-	if _, writeErr := stream.WriteContext(ctx, data); writeErr != nil {
-		return fmt.Errorf("write close request: %w", writeErr)
-	}
-
-	// Read response.
-	buf := make([]byte, 4096)
-	n, err := stream.ReadContext(ctx, buf)
-	if err != nil {
-		return fmt.Errorf("read close response: %w", err)
-	}
-
-	msg, err := proto.DecodeControlMessage(buf[:n])
-	if err != nil {
-		return fmt.Errorf("decode close response: %w", err)
-	}
-
 	if msg.CloseResponse == nil {
 		return fmt.Errorf("unexpected response type (expected close response)")
 	}
-
 	if !msg.CloseResponse.Success {
 		return fmt.Errorf("server rejected close request")
 	}

@@ -77,13 +77,18 @@ type OIDCValidator struct {
 	client  *http.Client
 	jwksURL string
 
-	mu        sync.RWMutex
-	keyCache  map[string]crypto.PublicKey // kid → public key
-	cacheExp  time.Time
-	refreshMu sync.Mutex
+	mu              sync.RWMutex
+	keyCache        map[string]crypto.PublicKey // kid → public key
+	cacheExp        time.Time
+	lastMissRefresh time.Time
+	refreshMu       sync.Mutex
 }
 
-const jwksCacheTTL = 15 * time.Minute
+const (
+	jwksCacheTTL            = 15 * time.Minute
+	jwksMissRefreshCooldown = 30 * time.Second
+	oidcMaxResponseSize     = 1 << 20 // 1 MiB
+)
 
 // claimEmail is the standard OIDC claim name used as the default team claim
 // and as a default OAuth2 scope (see also pkg/auth/oauth.go).
@@ -140,7 +145,7 @@ func (v *OIDCValidator) discover() error {
 	var discovery struct {
 		JWKSURI string `json:"jwks_uri"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&discovery); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, oidcMaxResponseSize)).Decode(&discovery); err != nil {
 		return fmt.Errorf("decode well-known response: %w", err)
 	}
 	if discovery.JWKSURI == "" {
@@ -163,7 +168,11 @@ func (v *OIDCValidator) refreshKeys() error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("JWKS endpoint returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oidcMaxResponseSize))
 	if err != nil {
 		return fmt.Errorf("read JWKS: %w", err)
 	}
@@ -184,6 +193,10 @@ func (v *OIDCValidator) refreshKeys() error {
 		newCache[kid] = key
 	}
 
+	if len(newCache) == 0 {
+		return errors.New("JWKS response contained no usable keys")
+	}
+
 	v.mu.Lock()
 	v.keyCache = newCache
 	v.cacheExp = time.Now().Add(jwksCacheTTL)
@@ -192,28 +205,41 @@ func (v *OIDCValidator) refreshKeys() error {
 	return nil
 }
 
-// getKey returns the public key for the given key ID.
-// It refreshes the JWKS cache if necessary.
-func (v *OIDCValidator) getKey(kid string) (crypto.PublicKey, error) {
+// cachedKey takes a consistent snapshot of the JWKS cache and miss cooldown.
+func (v *OIDCValidator) cachedKey(kid string) (key crypto.PublicKey, hit, freshMiss, cooldown bool) {
 	v.mu.RLock()
-	key, ok := v.keyCache[kid]
-	expired := time.Now().After(v.cacheExp)
-	v.mu.RUnlock()
+	defer v.mu.RUnlock()
+	now := time.Now()
+	key, hit = v.keyCache[kid]
+	if now.After(v.cacheExp) {
+		return nil, false, false, false
+	}
+	freshMiss = !hit && len(v.keyCache) > 0
+	return key, hit, freshMiss, freshMiss && now.Sub(v.lastMissRefresh) < jwksMissRefreshCooldown
+}
 
-	if ok && !expired {
+func (v *OIDCValidator) getKey(kid string) (crypto.PublicKey, error) {
+	key, ok, _, cooldown := v.cachedKey(kid)
+	if ok {
 		return key, nil
 	}
-
+	if cooldown {
+		return nil, fmt.Errorf("no key found for kid=%q", kid)
+	}
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
-
-	// Another goroutine may have refreshed while we were waiting.
-	v.mu.RLock()
-	key, ok = v.keyCache[kid]
-	expired = time.Now().After(v.cacheExp)
-	v.mu.RUnlock()
-	if ok && !expired {
+	// A concurrent refresh may have supplied the key while we waited.
+	key, ok, freshMiss, cooldown := v.cachedKey(kid)
+	if ok {
 		return key, nil
+	}
+	if cooldown {
+		return nil, fmt.Errorf("no key found for kid=%q", kid)
+	}
+	if freshMiss {
+		v.mu.Lock()
+		v.lastMissRefresh = time.Now()
+		v.mu.Unlock()
 	}
 
 	if err := v.refreshKeys(); err != nil {
@@ -312,7 +338,10 @@ func (v *OIDCValidator) buildClaims(_, payloadJSON []byte) (*Claims, error) {
 		return nil, fmt.Errorf("%w: audience mismatch", ErrInvalidToken)
 	}
 	now := time.Now()
-	if payload.Exp > 0 && now.After(time.Unix(payload.Exp, 0).Add(clockSkewLeeway)) {
+	if payload.Exp <= 0 {
+		return nil, fmt.Errorf("%w: missing exp claim", ErrInvalidToken)
+	}
+	if now.After(time.Unix(payload.Exp, 0).Add(clockSkewLeeway)) {
 		return nil, ErrTokenExpired
 	}
 	// Reject tokens that aren't valid yet (nbf), with the same leeway.

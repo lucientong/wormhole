@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wormhole Traffic Inspector</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid #1e293b; background: #020617; }
+    .controls { display: flex; gap: 8px; }
+    button { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+    button:hover { background: #334155; }
+    main { display: grid; grid-template-columns: 380px 1fr; height: calc(100vh - 53px); }
+    #list { border-right: 1px solid #1e293b; overflow-y: auto; }
+    .row { display: flex; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #1e293b; cursor: pointer; font-size: 13px; }
+    .row:hover, .row.active { background: #1e293b; }
+    .method { font-weight: 700; min-width: 48px; color: #38bdf8; }
+    .status { font-weight: 600; min-width: 34px; }
+    .s2 { color: #4ade80; } .s4 { color: #fbbf24; } .s5 { color: #f87171; }
+    .path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #detail { padding: 16px 20px; overflow: auto; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Wormhole Inspector</strong>
+    <div class="controls">
+      <button onclick="refresh()">Refresh</button>
+      <button onclick="clearRecords()">Clear</button>
+    </div>
+  </header>
+  <main>
+    <div id="list"></div>
+    <div id="detail">Select a request to inspect details.</div>
+  </main>
+  <script>
+    let records = [];
+    async function refresh() {
+      const res = await fetch('/api/inspector/records');
+      const data = await res.json();
+      records = Array.isArray(data) ? data : [];
+      render();
+    }
+    function render() {
+      const el = document.getElementById('list');
+      el.replaceChildren(...records.map(r => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.addEventListener('click', () => selectRecord(r.id));
+        const status = r.status >= 500 ? 's5' : r.status >= 400 ? 's4' : 's2';
+        for (const [name, value] of [['method', r.method], ['status ' + status, r.status || '-'],
+            ['path', r.path], ['', Math.round((r.duration || 0) / 1e6) + 'ms']]) {
+          const field = document.createElement('span');
+          field.className = name;
+          field.textContent = value;
+          row.append(field);
+        }
+        return row;
+      }));
+    }
+    async function selectRecord(id) {
+      const res = await fetch('/api/inspector/records/' + encodeURIComponent(id));
+      const data = await res.json();
+      document.getElementById('detail').textContent = JSON.stringify(data, null, 2);
+    }
+    async function clearRecords() {
+      await fetch('/api/inspector/clear', { method: 'POST' });
+      refresh();
+    }
+    refresh();
+  </script>
+</body>
+</html>

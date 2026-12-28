@@ -382,3 +382,36 @@ func TestWSHub_RemoveClient(t *testing.T) {
 
 	assert.Equal(t, 0, hub.ClientCount())
 }
+
+func TestWSHub_OriginValidation(t *testing.T) {
+	insp := New(DefaultConfig())
+	defer insp.Close()
+
+	hub := NewWSHub(insp)
+	defer hub.Close()
+
+	cases := []struct {
+		name   string
+		host   string
+		origin string
+		want   bool
+	}{
+		{"no origin (CLI)", "127.0.0.1:4040", "", true},
+		{"localhost origin", "127.0.0.1:4040", "http://localhost:4040", true},
+		{"loopback origin", "127.0.0.1:4040", "http://127.0.0.1:5173", true},
+		{"same host origin", "inspector.internal:4040", "http://inspector.internal:4040", true},
+		{"evil cross-origin", "127.0.0.1:4040", "https://evil.example.com", false},
+		{"malformed origin", "127.0.0.1:4040", "://bad", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/api/inspector/ws", nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			assert.Equal(t, tc.want, hub.verifyOrigin(req))
+		})
+	}
+}

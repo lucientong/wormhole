@@ -2,36 +2,91 @@ package server
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
+
+// routerSnapshot is an immutable snapshot of all routing tables published
+// atomically on every write so HTTP hot-path lookups are completely lock-free.
+type routerSnapshot struct {
+	subdomains map[string]*ClientSession
+	hostnames  map[string]*ClientSession
+	paths      map[string]*ClientSession
+}
 
 // Router manages the mapping between hostnames/paths and client sessions.
 // It supports both subdomain-based routing (e.g., myapp.tunnel.example.com)
 // and path-based routing (e.g., tunnel.example.com/myapp/).
 type Router struct {
-	domain string
+	domain          string
+	domainLower     string
+	subdomainSuffix string
 
 	// Subdomain-based routes: subdomain -> client.
+	// Mutated only under mu; readers use snap.
 	subdomains map[string]*ClientSession
 
 	// Custom hostname routes: hostname -> client.
+	// Mutated only under mu; readers use snap.
 	hostnames map[string]*ClientSession
 
 	// Path-based routes: path prefix -> client.
+	// Mutated only under mu; readers use snap.
 	paths map[string]*ClientSession
 
-	mu sync.RWMutex
+	snap atomic.Pointer[routerSnapshot]
+	mu   sync.RWMutex
 }
 
 // NewRouter creates a new router with the given base domain.
 func NewRouter(domain string) *Router {
-	return &Router{
-		domain:     domain,
+	domainLower := strings.ToLower(domain)
+	r := &Router{
+		domain:          domain,
+		domainLower:     domainLower,
+		subdomainSuffix: "." + domainLower,
+		subdomains:      make(map[string]*ClientSession),
+		hostnames:       make(map[string]*ClientSession),
+		paths:           make(map[string]*ClientSession),
+	}
+	r.snap.Store(&routerSnapshot{
 		subdomains: make(map[string]*ClientSession),
 		hostnames:  make(map[string]*ClientSession),
 		paths:      make(map[string]*ClientSession),
+	})
+	return r
+}
+
+func cloneRouteMap(src map[string]*ClientSession) map[string]*ClientSession {
+	dst := make(map[string]*ClientSession, len(src))
+	for k, v := range src {
+		dst[k] = v
 	}
+	return dst
+}
+
+// publishSnapshotLocked atomically publishes a copy-on-write snapshot.
+// Only the map(s) flagged as dirty are cloned; unchanged maps are reused
+// because published snapshots are strictly immutable.
+func (r *Router) publishSnapshotLocked(subDirty, hostDirty, pathDirty bool) {
+	old := r.snap.Load()
+	next := &routerSnapshot{
+		subdomains: old.subdomains,
+		hostnames:  old.hostnames,
+		paths:      old.paths,
+	}
+	if subDirty {
+		next.subdomains = cloneRouteMap(r.subdomains)
+	}
+	if hostDirty {
+		next.hostnames = cloneRouteMap(r.hostnames)
+	}
+	if pathDirty {
+		next.paths = cloneRouteMap(r.paths)
+	}
+	r.snap.Store(next)
 }
 
 // isStaleOwner reports whether an existing route owner is safe to reclaim:
@@ -71,6 +126,7 @@ func (r *Router) RegisterSubdomain(subdomain string, client *ClientSession) erro
 	}
 
 	r.subdomains[subdomain] = client
+	r.publishSnapshotLocked(true, false, false)
 	return nil
 }
 
@@ -86,6 +142,7 @@ func (r *Router) RegisterHostname(hostname string, client *ClientSession) error 
 	}
 
 	r.hostnames[hostname] = client
+	r.publishSnapshotLocked(false, true, false)
 	return nil
 }
 
@@ -101,6 +158,7 @@ func (r *Router) RegisterPath(pathPrefix string, client *ClientSession) error {
 	}
 
 	r.paths[pathPrefix] = client
+	r.publishSnapshotLocked(false, false, true)
 	return nil
 }
 
@@ -110,21 +168,36 @@ func (r *Router) RegisterPath(pathPrefix string, client *ClientSession) error {
 func (r *Router) UnregisterSubdomain(subdomain string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.subdomains, strings.ToLower(subdomain))
+	key := strings.ToLower(subdomain)
+	if _, exists := r.subdomains[key]; !exists {
+		return
+	}
+	delete(r.subdomains, key)
+	r.publishSnapshotLocked(true, false, false)
 }
 
 // UnregisterHostname removes a single custom hostname route, if present.
 func (r *Router) UnregisterHostname(hostname string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.hostnames, strings.ToLower(hostname))
+	key := strings.ToLower(hostname)
+	if _, exists := r.hostnames[key]; !exists {
+		return
+	}
+	delete(r.hostnames, key)
+	r.publishSnapshotLocked(false, true, false)
 }
 
 // UnregisterPath removes a single path-prefix route, if present.
 func (r *Router) UnregisterPath(pathPrefix string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.paths, normalizePath(pathPrefix))
+	key := normalizePath(pathPrefix)
+	if _, exists := r.paths[key]; !exists {
+		return
+	}
+	delete(r.paths, key)
+	r.publishSnapshotLocked(false, false, true)
 }
 
 // UnregisterRouteIfOwned removes the specific route entry only when the
@@ -142,18 +215,21 @@ func (r *Router) UnregisterRouteIfOwned(entry RouteEntry, client *ClientSession)
 			return false
 		}
 		delete(r.subdomains, key)
+		r.publishSnapshotLocked(true, false, false)
 	case entry.Hostname != "":
 		key := strings.ToLower(entry.Hostname)
 		if r.hostnames[key] != client {
 			return false
 		}
 		delete(r.hostnames, key)
+		r.publishSnapshotLocked(false, true, false)
 	case entry.PathPrefix != "":
 		key := normalizePath(entry.PathPrefix)
 		if r.paths[key] != client {
 			return false
 		}
 		delete(r.paths, key)
+		r.publishSnapshotLocked(false, false, true)
 	default:
 		return false
 	}
@@ -165,10 +241,13 @@ func (r *Router) Unregister(client *ClientSession) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var subDirty, hostDirty, pathDirty bool
+
 	// Remove subdomain routes.
 	for subdomain, c := range r.subdomains {
 		if c == client {
 			delete(r.subdomains, subdomain)
+			subDirty = true
 		}
 	}
 
@@ -176,6 +255,7 @@ func (r *Router) Unregister(client *ClientSession) {
 	for hostname, c := range r.hostnames {
 		if c == client {
 			delete(r.hostnames, hostname)
+			hostDirty = true
 		}
 	}
 
@@ -183,7 +263,12 @@ func (r *Router) Unregister(client *ClientSession) {
 	for path, c := range r.paths {
 		if c == client {
 			delete(r.paths, path)
+			pathDirty = true
 		}
+	}
+
+	if subDirty || hostDirty || pathDirty {
+		r.publishSnapshotLocked(subDirty, hostDirty, pathDirty)
 	}
 }
 
@@ -193,38 +278,47 @@ func (r *Router) Unregister(client *ClientSession) {
 // used by P2P target matching (`wormhole connect <subdomain>`), which
 // addresses peers by subdomain regardless of the public base domain.
 func (r *Router) LookupSubdomain(subdomain string) *ClientSession {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.subdomains[strings.ToLower(subdomain)]
+	return r.snap.Load().subdomains[strings.ToLower(subdomain)]
 }
 
-// Route resolves a host and path to a client session.
+// LookupHostname returns the client session registered for the given custom
+// hostname, or nil if no client currently owns it.
+func (r *Router) LookupHostname(hostname string) *ClientSession {
+	return r.snap.Load().hostnames[strings.ToLower(stripPort(hostname))]
+}
+
+// LookupPath returns the client session matching the longest registered path
+// prefix for reqPath, or nil if no path route matches.
+func (r *Router) LookupPath(reqPath string) *ClientSession {
+	return matchPathIn(r.snap.Load().paths, reqPath)
+}
+
+// Route resolves a host and path to a client session lock-free via the
+// latest copy-on-write snapshot.
 // It checks in order: custom hostname, subdomain, path prefix.
 func (r *Router) Route(host, path string) *ClientSession {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	snap := r.snap.Load()
 
-	// Strip port from host if present.
-	if idx := strings.LastIndex(host, ":"); idx != -1 {
-		host = host[:idx]
-	}
-	host = strings.ToLower(host)
+	// Strip port (IPv6-safe) and normalize case.
+	host = strings.ToLower(stripPort(host))
 
 	// 1. Try custom hostname match.
-	if client, ok := r.hostnames[host]; ok {
+	if client, ok := snap.hostnames[host]; ok {
 		return client
 	}
 
 	// 2. Try subdomain match.
-	subdomain := r.extractSubdomain(host)
-	if subdomain != "" {
-		if client, ok := r.subdomains[subdomain]; ok {
+	if subdomain := extractSubdomainWithSuffix(host, r.subdomainSuffix); subdomain != "" {
+		if client, ok := snap.subdomains[subdomain]; ok {
 			return client
 		}
 	}
 
 	// 3. Try path prefix match (longest match wins).
-	return r.matchPath(path)
+	if len(snap.paths) == 0 {
+		return nil
+	}
+	return matchPathIn(snap.paths, path)
 }
 
 // SubdomainURL returns the public URL for a subdomain.
@@ -238,39 +332,62 @@ func (r *Router) SubdomainURL(subdomain string, useTLS bool) string {
 
 // ActiveRoutes returns the number of active routes.
 func (r *Router) ActiveRoutes() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return len(r.subdomains) + len(r.hostnames) + len(r.paths)
+	snap := r.snap.Load()
+	return len(snap.subdomains) + len(snap.hostnames) + len(snap.paths)
 }
 
-// extractSubdomain extracts the subdomain from a host given the base domain.
+// extractSubdomain extracts the subdomain from a host given the router's base domain.
 // For example, "myapp.tunnel.example.com" with domain "tunnel.example.com" returns "myapp".
 func (r *Router) extractSubdomain(host string) string {
-	domain := strings.ToLower(r.domain)
+	return extractSubdomainWithSuffix(host, r.subdomainSuffix)
+}
 
-	// Host must end with ".domain".
-	suffix := "." + domain
-	if !strings.HasSuffix(host, suffix) {
+// stripPort removes a trailing ":port" from host (IPv4, DNS, or IPv6 "[::1]:8080")
+// and unwraps bare bracketed IPv6 literals ("[::1]" -> "::1").
+func stripPort(host string) string {
+	if !strings.ContainsRune(host, ':') {
+		return host
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
+// extractSubdomainWithSuffix extracts a single-label subdomain from a
+// lowercased, port-stripped host given a precomputed lowercase suffix (".domain").
+func extractSubdomainWithSuffix(host, suffix string) string {
+	if len(suffix) <= 1 || !strings.HasSuffix(host, suffix) {
 		return ""
 	}
-
 	subdomain := host[:len(host)-len(suffix)]
-	// Subdomain should be a single label (no dots).
-	if strings.Contains(subdomain, ".") {
+	if subdomain == "" || strings.ContainsRune(subdomain, '.') {
 		return ""
 	}
-
 	return subdomain
 }
 
-// matchPath finds the client session matching the longest path prefix.
-func (r *Router) matchPath(reqPath string) *ClientSession {
+// extractSubdomain extracts a single-label subdomain from host given the base domain.
+// Case-insensitive and IPv6/port-safe.
+func extractSubdomain(host, domain string) string {
+	if domain == "" {
+		return ""
+	}
+	h := strings.ToLower(stripPort(host))
+	return extractSubdomainWithSuffix(h, "."+strings.ToLower(domain))
+}
+
+// matchPathIn finds the client session matching the longest path prefix in paths.
+func matchPathIn(paths map[string]*ClientSession, reqPath string) *ClientSession {
 	reqPath = normalizePath(reqPath)
 
 	var bestMatch *ClientSession
 	bestLen := 0
 
-	for prefix, client := range r.paths {
+	for prefix, client := range paths {
 		if strings.HasPrefix(reqPath, prefix) && len(prefix) > bestLen {
 			bestMatch = client
 			bestLen = len(prefix)

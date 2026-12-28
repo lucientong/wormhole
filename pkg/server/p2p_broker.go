@@ -132,23 +132,23 @@ func (b *p2pBroker) HandleOffer(client *ClientSession, stream *tunnel.Stream, re
 		return
 	}
 
-	// Check if both NAT types are traversable.
-	if !b.isP2PCompatible(req.NATType, peer.P2PNATType) {
-		log.Info().
-			Str("client_nat", req.NATType).
-			Str("peer_nat", peer.P2PNATType).
-			Msg("NAT types not compatible for P2P")
-		resp := proto.NewP2POfferResponse(false, errP2PNATIncompatible, "", "", "", "")
-		_ = proto.WriteControlMessage(stream, resp)
-		return
-	}
-
-	// Found the target! Return peer info to initiator.
+	// Found the target! Snapshot peer info under lock before checking compatibility.
 	peer.mu.Lock()
 	peerAddr := peer.P2PPublicAddr
 	peerNATType := peer.P2PNATType
 	peerPublicKey := peer.P2PPublicKey
 	peer.mu.Unlock()
+
+	// Check if both NAT types are traversable.
+	if !b.isP2PCompatible(req.NATType, peerNATType) {
+		log.Info().
+			Str("client_nat", req.NATType).
+			Str("peer_nat", peerNATType).
+			Msg("NAT types not compatible for P2P")
+		resp := proto.NewP2POfferResponse(false, errP2PNATIncompatible, "", "", "", "")
+		_ = proto.WriteControlMessage(stream, resp)
+		return
+	}
 
 	log.Info().
 		Str("client", client.ID).

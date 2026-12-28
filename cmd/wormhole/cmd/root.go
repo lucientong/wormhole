@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/lucientong/wormhole/pkg/client"
 	"github.com/lucientong/wormhole/pkg/version"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -56,7 +57,30 @@ Examples:
 		if len(args) == 1 {
 			port, _ := strconv.Atoi(args[0])
 			log.Info().Int("port", port).Msg("Quick mode - exposing local port")
-			startClient(port, "localhost:7000", "127.0.0.1", "", "", false, 0, "127.0.0.1", true, false, false, "", "http", "", "", 0)
+
+			cfg := client.DefaultConfig()
+			cfg.LocalPort = port
+			if persistent, err := client.LoadPersistentConfig(); err != nil {
+				log.Warn().Err(err).Msg("Failed to load persistent config, using defaults")
+			} else if persistent != nil {
+				client.ApplyPersistentConfig(&cfg, persistent, &client.FlagValues{})
+			}
+			// Env vars take precedence over persistent config when not set via flags.
+			if env := os.Getenv("WORMHOLE_SERVER"); env != "" {
+				cfg.ServerAddr = env
+			}
+			tokenSet := cfg.Token != ""
+			if env := os.Getenv("WORMHOLE_TOKEN"); env != "" {
+				cfg.Token = env
+				tokenSet = true
+			}
+			if b, ok := envTLS(); ok {
+				cfg.TLSEnabled = b
+			}
+
+			startClient(cfg.LocalPort, cfg.ServerAddr, cfg.LocalHost, cfg.Subdomain,
+				cfg.Token, tokenSet, cfg.InspectorPort, cfg.InspectorHost, cfg.P2PEnabled,
+				cfg.TLSEnabled, cfg.TLSInsecure, cfg.TLSCACert, "http", "", "", 0)
 			return
 		}
 		// No args, show help.
@@ -81,6 +105,7 @@ func init() {
 	rootCmd.AddCommand(tunnelsCmd)
 	rootCmd.AddCommand(loginCmd)
 	rootCmd.AddCommand(connectCmd)
+	rootCmd.AddCommand(tokenCmd)
 }
 
 // configureLogging sets up the zerolog logger.

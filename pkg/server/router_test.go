@@ -315,3 +315,31 @@ func TestRouter_Concurrency(t *testing.T) {
 	// Verify no panic or deadlock occurred and router is still functional.
 	assert.Greater(t, r.ActiveRoutes(), 0, "should have active routes after concurrent operations")
 }
+
+func TestStripPortAndExtractSubdomain(t *testing.T) {
+	assert.Equal(t, "example.com", stripPort("example.com"))
+	assert.Equal(t, "example.com", stripPort("example.com:8080"))
+	assert.Equal(t, "::1", stripPort("[::1]:8080"))
+	assert.Equal(t, "::1", stripPort("[::1]"))
+	assert.Equal(t, "127.0.0.1", stripPort("127.0.0.1:443"))
+
+	assert.Equal(t, "myapp", extractSubdomain("MYAPP.Tunnel.Example.COM:443", "tunnel.example.com"))
+	assert.Equal(t, "", extractSubdomain("a.b.tunnel.example.com", "tunnel.example.com"))
+	assert.Equal(t, "", extractSubdomain("tunnel.example.com", "tunnel.example.com"))
+	assert.Equal(t, "", extractSubdomain(".tunnel.example.com", "tunnel.example.com"))
+}
+
+func TestRouter_LookupHostnameAndPath(t *testing.T) {
+	r := NewRouter("tunnel.example.com")
+	c1 := &ClientSession{ID: "c1"}
+	c2 := &ClientSession{ID: "c2"}
+	require.NoError(t, r.RegisterHostname("custom.example.org", c1))
+	require.NoError(t, r.RegisterPath("/api", c1))
+	require.NoError(t, r.RegisterPath("/api/v2", c2))
+
+	assert.Same(t, c1, r.LookupHostname("CUSTOM.example.org:443"))
+	assert.Nil(t, r.LookupHostname("missing.example.org"))
+	assert.Same(t, c2, r.LookupPath("/api/v2/items"))
+	assert.Same(t, c1, r.LookupPath("/api/v1/items"))
+	assert.Nil(t, r.LookupPath("/other"))
+}

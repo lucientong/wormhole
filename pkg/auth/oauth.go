@@ -35,7 +35,13 @@ const grantTypeRefreshToken = paramRefreshToken
 const (
 	errCodeAuthorizationPending = "authorization_pending"
 	errCodeSlowDown             = "slow_down"
+
+	oauthMaxResponseSize = 1 << 20 // 1 MiB
 )
+
+// oauthHTTPClient is shared across OAuth2 requests so connections are reused
+// and each call does not allocate a new client/transport.
+var oauthHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
 // DeviceFlowConfig configures an OAuth2 Device Authorization Grant flow.
 type DeviceFlowConfig struct {
@@ -140,7 +146,6 @@ func PollDeviceFlow(ctx context.Context, dc *DeviceCode) (*TokenResult, error) {
 	}
 
 	deadline := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
-	client := &http.Client{Timeout: 10 * time.Second}
 
 	for {
 		select {
@@ -153,7 +158,7 @@ func PollDeviceFlow(ctx context.Context, dc *DeviceCode) (*TokenResult, error) {
 			return nil, errors.New("device code expired")
 		}
 
-		result, err := requestToken(ctx, client, dc.TokenEndpoint, url.Values{
+		result, err := requestToken(ctx, oauthHTTPClient, dc.TokenEndpoint, url.Values{
 			paramGrantType:  {grantTypeDeviceCode},
 			paramDeviceCode: {dc.DeviceCode},
 			paramClientID:   {dc.ClientID},
@@ -181,8 +186,7 @@ func RefreshAccessToken(ctx context.Context, tokenEndpoint, clientID, refreshTok
 		return nil, errors.New("refresh access token: tokenEndpoint, clientID and refreshToken are required")
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	result, err := requestToken(ctx, client, tokenEndpoint, url.Values{
+	result, err := requestToken(ctx, oauthHTTPClient, tokenEndpoint, url.Values{
 		paramGrantType:    {grantTypeRefreshToken},
 		paramRefreshToken: {refreshToken},
 		paramClientID:     {clientID},
@@ -208,18 +212,21 @@ func discoverDeviceEndpoints(ctx context.Context, issuer string) (deviceEP, toke
 		return "", "", err
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := oauthHTTPClient.Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("OIDC discovery: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("OIDC discovery returned HTTP %d", resp.StatusCode)
+	}
+
 	var discovery struct {
 		DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
 		TokenEndpoint               string `json:"token_endpoint"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&discovery); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, oauthMaxResponseSize)).Decode(&discovery); err != nil {
 		return "", "", fmt.Errorf("decode discovery: %w", err)
 	}
 	if discovery.DeviceAuthorizationEndpoint == "" {
@@ -240,14 +247,16 @@ func startDeviceAuthorization(ctx context.Context, deviceEP, tokenEP string, cfg
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := oauthHTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("device authorization request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, oauthMaxResponseSize))
+	if err != nil {
+		return nil, fmt.Errorf("read device authorization response: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("device authorization request failed (HTTP %d): %s", resp.StatusCode, respBody)
 	}
@@ -299,7 +308,10 @@ func requestToken(ctx context.Context, client *http.Client, tokenEndpoint string
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, oauthMaxResponseSize))
+	if err != nil {
+		return nil, fmt.Errorf("read token response: %w", err)
+	}
 
 	var result struct {
 		AccessToken  string `json:"access_token"`

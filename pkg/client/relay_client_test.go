@@ -159,7 +159,7 @@ func TestRelayClient_ReloadTunnels_AddsRemovesAndKeepsUnchanged(t *testing.T) {
 }
 
 // TestRelayClient_ReloadTunnels_NotConnected verifies ReloadTunnels is a
-// safe no-op (not a panic) when called with no live mux — e.g. a SIGHUP
+// deferred update when called with no live mux — e.g. a SIGHUP
 // arriving in the reconnect backoff window.
 func TestRelayClient_ReloadTunnels_NotConnected(t *testing.T) {
 	cfg := DefaultConfig()
@@ -171,6 +171,7 @@ func TestRelayClient_ReloadTunnels_NotConnected(t *testing.T) {
 		r.ReloadTunnels(context.Background(), []TunnelDef{{Name: "a", LocalPort: 8001}})
 	})
 	assert.Empty(t, r.activeTunnels)
+	require.Equal(t, []TunnelDef{{Name: "a", LocalPort: 8001}}, r.config.Tunnels)
 }
 
 // TestRelayClient_AuthenticateWithRefresh_RetriesWithNewTokenOnRejection
@@ -538,4 +539,89 @@ func TestRelayClient_PublicURL_And_SessionID(t *testing.T) {
 
 	assert.Equal(t, "https://mysubdomain.example.com", r.PublicURL())
 	assert.Equal(t, "session-42", r.SessionID())
+}
+
+func TestRelayClient_ReloadTunnels_DetectsModifiedAndSyncsConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Tunnels = []TunnelDef{
+		{Name: "web", LocalPort: 8080, Subdomain: "web"},
+	}
+	r, serverMux := newTestRelayClient(t, cfg)
+	registered, closed := serveFakeRegistryPeer(t, serverMux)
+
+	r.activeTunnelsMu.Lock()
+	at := &ActiveTunnel{Def: cfg.Tunnels[0], TunnelID: "tid-web"}
+	r.activeTunnels["web"] = at
+	r.activeTunnelsByID["tid-web"] = at
+	r.activeTunnelsMu.Unlock()
+
+	updatedDefs := []TunnelDef{
+		{Name: "web", LocalPort: 9090, Subdomain: "web"},
+	}
+	r.ReloadTunnels(context.Background(), updatedDefs)
+
+	select {
+	case id := <-closed:
+		assert.Equal(t, "tid-web", id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("modified tunnel was not closed")
+	}
+	select {
+	case sub := <-registered:
+		assert.Equal(t, "web", sub)
+	case <-time.After(2 * time.Second):
+		t.Fatal("modified tunnel was not re-registered")
+	}
+
+	r.mu.Lock()
+	require.Len(t, r.config.Tunnels, 1)
+	assert.Equal(t, 9090, r.config.Tunnels[0].LocalPort)
+	r.mu.Unlock()
+}
+
+func TestRelayClient_CreateAndDeleteTunnel_SyncConfigAndByID(t *testing.T) {
+	cfg := DefaultConfig()
+	r, serverMux := newTestRelayClient(t, cfg)
+	_, _ = serveFakeRegistryPeer(t, serverMux)
+
+	at, err := r.CreateTunnel(context.Background(), TunnelDef{Name: "api", LocalPort: 4000, Subdomain: "api"})
+	require.NoError(t, err)
+
+	host, port := r.ResolveLocalAddr(at.TunnelID)
+	assert.Equal(t, defaultLocalHost, host)
+	assert.Equal(t, 4000, port)
+
+	r.mu.Lock()
+	require.Len(t, r.config.Tunnels, 1)
+	assert.Equal(t, "api", r.config.Tunnels[0].Name)
+	r.mu.Unlock()
+
+	require.NoError(t, r.DeleteTunnel(context.Background(), "api"))
+
+	r.mu.Lock()
+	assert.Empty(t, r.config.Tunnels)
+	r.mu.Unlock()
+	r.activeTunnelsMu.RLock()
+	assert.Empty(t, r.activeTunnelsByID)
+	r.activeTunnelsMu.RUnlock()
+}
+
+func TestRelayClient_HeartbeatLoop_ZeroIntervalNoPanic(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.HeartbeatInterval = 0
+	closeCh := make(chan struct{})
+	var wg sync.WaitGroup
+	r := newRelayClient(cfg, nil, nil, nil, closeCh, &wg)
+	wg.Add(1)
+	assert.NotPanics(t, func() {
+		r.heartbeatLoop(context.Background())
+	})
+}
+
+func TestExtractSubdomainFromURL(t *testing.T) {
+	assert.Equal(t, "abc123", extractSubdomainFromURL("https://abc123.example.com"))
+	assert.Equal(t, "myapp", extractSubdomainFromURL("http://myapp.tunnel.io:8080/foo"))
+	assert.Equal(t, "", extractSubdomainFromURL("http://localhost:8080"))
+	assert.Equal(t, "", extractSubdomainFromURL("http://127.0.0.1:8080"))
+	assert.Equal(t, "", extractSubdomainFromURL("tcp://relay.example.com:12345"))
 }

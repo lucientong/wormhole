@@ -1,4 +1,4 @@
-import { Component, onMount } from "solid-js";
+import { Component, onCleanup, onMount } from "solid-js";
 import Layout from "./components/Layout";
 import RequestList from "./components/RequestList";
 import RequestDetail from "./components/RequestDetail";
@@ -6,7 +6,8 @@ import { initStore } from "./stores/requests";
 
 const App: Component = () => {
   onMount(() => {
-    initStore();
+    const dispose = initStore();
+    onCleanup(dispose);
   });
 
   return (

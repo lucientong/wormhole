@@ -104,6 +104,8 @@ func NewAuditLogger(config AuditLoggerConfig) *AuditLogger {
 
 // Log writes an audit event to the log writer and, when configured, to the store.
 func (l *AuditLogger) Log(event AuditEvent) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if !l.enabled {
 		return
 	}
@@ -112,9 +114,6 @@ func (l *AuditLogger) Log(event AuditEvent) {
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now()
 	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	// Persist to store. A failure here must not block or fail the
 	// caller's hot path (auditing is best-effort), but it also must not
@@ -302,6 +301,8 @@ func (l *AuditLogger) LogP2PFallback(sessionID, reason string) {
 
 // IsEnabled returns whether audit logging is enabled.
 func (l *AuditLogger) IsEnabled() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.enabled
 }
 

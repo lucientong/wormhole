@@ -1,10 +1,13 @@
 package inspector
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -58,15 +61,19 @@ func New(config Config) *Inspector {
 
 // Capture records a request/response pair.
 func (i *Inspector) Capture(req *http.Request, reqBody []byte, resp *http.Response, respBody []byte, duration time.Duration, err error) *Record {
+	return i.captureWithSizes(req, reqBody, int64(len(reqBody)), resp, respBody, int64(len(respBody)), duration, err)
+}
+
+func (i *Inspector) captureWithSizes(req *http.Request, reqBody []byte, reqTotalSize int64, resp *http.Response, respBody []byte, respTotalSize int64, duration time.Duration, err error) *Record {
 	if !i.IsEnabled() {
 		return nil
 	}
 
 	record := NewRecord(generateID(), req)
-	record.SetRequestBody(reqBody, i.config.MaxBodySize)
+	record.setRequestBodyWithSize(reqBody, reqTotalSize, i.config.MaxBodySize)
 
 	if resp != nil {
-		record.SetResponse(resp, respBody, i.config.MaxBodySize)
+		record.setResponseWithSize(resp, respBody, respTotalSize, i.config.MaxBodySize)
 	}
 
 	if err != nil {
@@ -135,6 +142,16 @@ func (i *Inspector) RecordSummaries(limit, offset int) []*RecordSummary {
 	return i.storage.ListSummaries(limit, offset)
 }
 
+// RecordsFiltered returns paginated records matching filter (newest first).
+func (i *Inspector) RecordsFiltered(limit, offset int, filter func(*Record) bool) []*Record {
+	return i.storage.ListFiltered(limit, offset, filter)
+}
+
+// RecordSummariesFiltered returns paginated record summaries matching filter (newest first).
+func (i *Inspector) RecordSummariesFiltered(limit, offset int, filter func(*Record) bool) []*RecordSummary {
+	return i.storage.ListSummariesFiltered(limit, offset, filter)
+}
+
 // Get retrieves a single record by ID.
 func (i *Inspector) Get(id string) *Record {
 	return i.storage.Get(id)
@@ -148,6 +165,11 @@ func (i *Inspector) Clear() {
 // Count returns the number of stored records.
 func (i *Inspector) Count() int {
 	return i.storage.Count()
+}
+
+// Capacity returns the maximum number of records that can be stored.
+func (i *Inspector) Capacity() int {
+	return i.storage.Capacity()
 }
 
 // SetEnabled enables or disables traffic capture.
@@ -188,7 +210,8 @@ func (i *Inspector) Close() {
 	i.subscribers = nil
 }
 
-// Wrap wraps an HTTP handler to capture traffic.
+// Wrap wraps an HTTP handler to capture traffic without truncating request or
+// response bodies on the wire.
 func (i *Inspector) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !i.IsEnabled() {
@@ -198,12 +221,16 @@ func (i *Inspector) Wrap(next http.Handler) http.Handler {
 
 		start := time.Now()
 
-		// Capture request body.
-		var reqBody []byte
+		// Stream the request body through a capped tee reader so downstream
+		// handlers receive 100% of bytes on the wire while we capture up to
+		// MaxBodySize and record the true total wire size.
+		var tc *cappedTeeReadCloser
 		if r.Body != nil {
-			reqBody, _ = io.ReadAll(io.LimitReader(r.Body, i.config.MaxBodySize+1))
-			_ = r.Body.Close()
-			r.Body = io.NopCloser(bytes.NewReader(reqBody))
+			tc = &cappedTeeReadCloser{
+				rc:      r.Body,
+				maxSize: i.config.MaxBodySize,
+			}
+			r.Body = tc
 		}
 
 		// Wrap response writer to capture response.
@@ -217,24 +244,82 @@ func (i *Inspector) Wrap(next http.Handler) http.Handler {
 
 		duration := time.Since(start)
 
-		// Create a fake response for recording.
+		var reqBody []byte
+		var reqTotalSize int64
+		if tc != nil {
+			reqBody, reqTotalSize = tc.captured()
+		}
+
+		statusCode := rw.statusCode
+		if statusCode == 0 && !rw.hijacked {
+			statusCode = http.StatusOK
+		}
+
 		resp := &http.Response{
-			StatusCode: rw.statusCode,
-			Status:     http.StatusText(rw.statusCode),
+			StatusCode: statusCode,
+			Status:     http.StatusText(statusCode),
 			Header:     rw.Header(),
 		}
 
-		// Capture the record.
-		i.Capture(r, reqBody, resp, rw.body.Bytes(), duration, nil)
+		i.captureWithSizes(r, reqBody, reqTotalSize, resp, rw.body.Bytes(), rw.bodySize, duration, nil)
 	})
 }
 
-// responseCapture captures response data.
+// cappedTeeReadCloser forwards 100% of bytes from rc to the caller while
+// capturing up to maxSize bytes into an internal buffer and tracking total
+// bytes read.
+type cappedTeeReadCloser struct {
+	rc      io.ReadCloser
+	maxSize int64
+
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	total int64
+}
+
+func (c *cappedTeeReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		c.total += int64(n)
+		if int64(c.buf.Len()) < c.maxSize {
+			remaining := c.maxSize - int64(c.buf.Len())
+			if int64(n) <= remaining {
+				c.buf.Write(p[:n])
+			} else {
+				c.buf.Write(p[:remaining])
+			}
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *cappedTeeReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+func (c *cappedTeeReadCloser) captured() ([]byte, int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.buf.Len() == 0 {
+		return nil, c.total
+	}
+	cp := make([]byte, c.buf.Len())
+	copy(cp, c.buf.Bytes())
+	return cp, c.total
+}
+
+// responseCapture captures response data while preserving http.Flusher,
+// http.Hijacker, and Unwrap() support for SSE, WebSockets, and
+// http.ResponseController.
 type responseCapture struct {
 	http.ResponseWriter
 	statusCode  int
 	body        bytes.Buffer
+	bodySize    int64
 	wroteHeader bool
+	hijacked    bool
 	maxBodySize int64
 }
 
@@ -252,17 +337,49 @@ func (rc *responseCapture) Write(b []byte) (int, error) {
 		rc.wroteHeader = true
 	}
 
-	// Capture body up to max size.
-	if int64(rc.body.Len()) < rc.maxBodySize {
-		remaining := rc.maxBodySize - int64(rc.body.Len())
-		if int64(len(b)) <= remaining {
-			rc.body.Write(b)
-		} else {
-			rc.body.Write(b[:remaining])
+	n, err := rc.ResponseWriter.Write(b)
+	if n > 0 {
+		rc.bodySize += int64(n)
+		if int64(rc.body.Len()) < rc.maxBodySize {
+			remaining := rc.maxBodySize - int64(rc.body.Len())
+			if int64(n) <= remaining {
+				rc.body.Write(b[:n])
+			} else {
+				rc.body.Write(b[:remaining])
+			}
 		}
 	}
 
-	return rc.ResponseWriter.Write(b)
+	return n, err
+}
+
+// Flush implements http.Flusher so streaming responses (e.g. SSE) work when wrapped.
+func (rc *responseCapture) Flush() {
+	if flusher, ok := rc.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Hijack implements http.Hijacker so WebSocket upgrades work when wrapped.
+func (rc *responseCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := rc.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying ResponseWriter does not implement http.Hijacker")
+	}
+	conn, rw, err := hj.Hijack()
+	if err == nil {
+		rc.hijacked = true
+		if !rc.wroteHeader {
+			rc.statusCode = http.StatusSwitchingProtocols
+			rc.wroteHeader = true
+		}
+	}
+	return conn, rw, err
+}
+
+// Unwrap returns the underlying http.ResponseWriter for http.ResponseController.
+func (rc *responseCapture) Unwrap() http.ResponseWriter {
+	return rc.ResponseWriter
 }
 
 // generateID generates a unique ID for a record.

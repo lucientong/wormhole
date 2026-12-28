@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/lucientong/wormhole/pkg/proto"
 	"github.com/lucientong/wormhole/pkg/tunnel"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog/log"
 )
 
@@ -38,19 +40,37 @@ const schemeHTTP = "http"
 // the global or per-client data-plane stream cap is full.
 var errStreamSlotSaturated = errors.New("server: concurrent stream limit reached")
 
-// copyBufSize matches the buffer size io.Copy would allocate internally by
-// default when neither side of a copy implements WriterTo/ReaderFrom, so
-// pooling it preserves the existing throughput characteristics
-// while avoiding a fresh 32KB allocation on every proxied HTTP response,
-// WebSocket connection, and TCP tunnel connection.
-const copyBufSize = 32 * 1024
+// headerStreamKeepalive signals that the tunnel client supports reusing the
+// underlying multiplexed stream for subsequent HTTP/1.1 requests.
+const headerStreamKeepalive = "X-Wormhole-Stream-Keepalive"
 
-// copyBufPool recycles the buffers copyWithPooledBuffer and
-// handleTCPConnection use for proxying: forwarding paths are the
-// hottest allocation site under concurrent connections (bounded by
-// MaxConcurrentStreams and MaxStreamsPerClient), so reusing buffers instead of
-// allocating fresh ones per connection meaningfully reduces steady-state
-// memory footprint and GC pressure.
+const (
+	// copyBufSize is the pooled scratch buffer size for proxying response
+	// bodies, WebSocket frames, and raw TCP streams.
+	copyBufSize = 64 * 1024
+
+	// httpStreamBufSize is the size of pooled bufio.Reader/Writer instances
+	// wrapping tunnel HTTP streams.
+	httpStreamBufSize = 32 * 1024
+
+	// maxPooledHTTPStreams bounds idle keep-alive streams per (client, tunnelID).
+	maxPooledHTTPStreams = 64
+
+	// pooledStreamMaxIdle evicts idle pooled HTTP tunnel streams older than this.
+	pooledStreamMaxIdle = 30 * time.Second
+)
+
+// pooledHTTPStream wraps a reusable multiplexed stream and its pooled bufio
+// buffers so consecutive HTTP/1.1 requests skip OpenStream + StreamRequest.
+type pooledHTTPStream struct {
+	stream    *tunnel.Stream
+	br        *bufio.Reader
+	bw        *bufio.Writer
+	idleSince time.Time
+}
+
+// copyBufPool recycles 64KB buffers used by copyWithPooledBuffer, copyAndFlush,
+// and handleTCPConnection.
 var copyBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, copyBufSize)
@@ -58,13 +78,95 @@ var copyBufPool = sync.Pool{
 	},
 }
 
+var bufioReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, httpStreamBufSize)
+	},
+}
+
+var bufioWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, httpStreamBufSize)
+	},
+}
+
+func getBufioReader(r io.Reader) *bufio.Reader {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putBufioReader(br *bufio.Reader) {
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
+}
+
+func getBufioWriter(w io.Writer) *bufio.Writer {
+	bw := bufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw
+}
+
+func putBufioWriter(bw *bufio.Writer) {
+	bw.Reset(nil)
+	bufioWriterPool.Put(bw)
+}
+
+func closePooledHTTPStream(ps *pooledHTTPStream) {
+	if ps == nil {
+		return
+	}
+	if ps.stream != nil {
+		_ = ps.stream.Close()
+	}
+	if ps.br != nil {
+		putBufioReader(ps.br)
+	}
+	if ps.bw != nil {
+		putBufioWriter(ps.bw)
+	}
+}
+
 // copyWithPooledBuffer is a drop-in replacement for io.Copy that borrows its
-// scratch buffer from copyBufPool instead of letting io.Copy allocate its
-// own default 32KB buffer on every call.
+// 64KB scratch buffer from copyBufPool.
 func copyWithPooledBuffer(dst io.Writer, src io.Reader) (int64, error) {
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
 	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
+// copyAndFlush streams chunks from src to dst while flushing after every read
+// so SSE (text/event-stream) and chunked responses arrive in real time.
+func copyAndFlush(dst io.Writer, src io.Reader, flusher http.Flusher) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	flusher.Flush()
+
+	var written int64
+	for {
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			nw, wErr := dst.Write(buf[:nr])
+			if nw > 0 {
+				written += int64(nw)
+			}
+			flusher.Flush()
+			if wErr != nil {
+				return written, wErr
+			}
+			if nr != nw {
+				return written, io.ErrShortWrite
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return written, nil
+			}
+			return written, rErr
+		}
+	}
 }
 
 // ProxyService owns the data plane: forwarding HTTP requests, WebSocket
@@ -91,11 +193,28 @@ type proxyService struct {
 	// its own *Router rather than reaching through Server): most callers
 	// construct both from the same *Router, but tests may inject a
 	// different one to exercise routing in isolation.
-	router   *Router
-	registry TunnelRegistry
-	cfg      Config
-	metrics  *Metrics
-	stats    *Stats
+	router          *Router
+	registry        TunnelRegistry
+	cfg             Config
+	domainLower     string
+	subdomainSuffix string
+	metrics         *Metrics
+	stats           *Stats
+
+	// Cached resolved Prometheus counters to avoid WithLabelValues lookups
+	// on every HTTP/WebSocket/TCP request.
+	reqHTTPSuccessCounter  prometheus.Counter
+	reqHTTPErrorCounter    prometheus.Counter
+	reqHTTPNotFoundCounter prometheus.Counter
+	reqHTTPRejectedCounter prometheus.Counter
+	reqWSSuccessCounter    prometheus.Counter
+	reqWSErrorCounter      prometheus.Counter
+	bytesInCounter         prometheus.Counter
+	bytesOutCounter        prometheus.Counter
+
+	// Cached cross-node reverse proxies backed by a shared keep-alive transport.
+	proxyTransport *http.Transport
+	nodeProxies    sync.Map // nodeAddr string -> *httputil.ReverseProxy
 
 	// serverCtx returns the root lifecycle context to use for operations
 	// that should be interrupted by server shutdown. Falls back
@@ -114,14 +233,33 @@ type proxyService struct {
 // case operations that would otherwise observe shutdown cancellation
 // just use context.Background() instead.
 func newProxyService(router *Router, registry TunnelRegistry, cfg Config, metrics *Metrics, stats *Stats, ctxFn func() context.Context) *proxyService {
-	return &proxyService{
-		router:    router,
-		registry:  registry,
-		cfg:       cfg,
-		metrics:   metrics,
-		stats:     stats,
-		serverCtx: ctxFn,
+	domainLower := strings.ToLower(cfg.Domain)
+	ps := &proxyService{
+		router:          router,
+		registry:        registry,
+		cfg:             cfg,
+		domainLower:     domainLower,
+		subdomainSuffix: "." + domainLower,
+		metrics:         metrics,
+		stats:           stats,
+		serverCtx:       ctxFn,
+		proxyTransport: &http.Transport{
+			MaxIdleConns:        1024,
+			MaxIdleConnsPerHost: 256,
+			IdleConnTimeout:     90 * time.Second,
+		},
 	}
+	if metrics != nil {
+		ps.reqHTTPSuccessCounter = metrics.RequestsTotal.WithLabelValues("http", "success")
+		ps.reqHTTPErrorCounter = metrics.RequestsTotal.WithLabelValues("http", "error")
+		ps.reqHTTPNotFoundCounter = metrics.RequestsTotal.WithLabelValues("http", "not_found")
+		ps.reqHTTPRejectedCounter = metrics.RequestsTotal.WithLabelValues("http", "rejected_saturated")
+		ps.reqWSSuccessCounter = metrics.RequestsTotal.WithLabelValues("websocket", "success")
+		ps.reqWSErrorCounter = metrics.RequestsTotal.WithLabelValues("websocket", "error")
+		ps.bytesInCounter = metrics.BytesTransferredTotal.WithLabelValues("in")
+		ps.bytesOutCounter = metrics.BytesTransferredTotal.WithLabelValues("out")
+	}
+	return ps
 }
 
 // ctx returns ps.serverCtx() if set, else context.Background().
@@ -160,7 +298,7 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ps.notFound(w, r)
 		// Record metrics for unrouted requests.
 		if ps.metrics != nil {
-			ps.metrics.RequestsTotal.WithLabelValues("http", "not_found").Inc()
+			ps.reqHTTPNotFoundCounter.Inc()
 			ps.metrics.RequestDurationSeconds.Observe(time.Since(start).Seconds())
 		}
 		return
@@ -174,7 +312,7 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if slotErr != nil {
 		http.Error(w, "Server busy: too many concurrent streams", http.StatusServiceUnavailable)
 		if ps.metrics != nil {
-			ps.metrics.RequestsTotal.WithLabelValues("http", "rejected_saturated").Inc()
+			ps.reqHTTPRejectedCounter.Inc()
 		}
 		return
 	}
@@ -182,7 +320,19 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Check if this is a WebSocket upgrade request.
 	if isWebSocketUpgrade(r) {
-		ps.handleWebSocket(client, w, r)
+		wsErr := ps.handleWebSocket(client, w, r)
+		if ps.metrics != nil {
+			if wsErr != nil {
+				ps.reqWSErrorCounter.Inc()
+			} else {
+				ps.reqWSSuccessCounter.Inc()
+			}
+			ps.metrics.RequestDurationSeconds.Observe(time.Since(start).Seconds())
+		}
+		atomic.AddUint64(&client.Requests, 1)
+		if ps.stats != nil {
+			atomic.AddUint64(&ps.stats.Requests, 1)
+		}
 		return
 	}
 
@@ -198,48 +348,58 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Tunnel error", http.StatusBadGateway)
 	}
 
+	ps.recordHTTPResult(client, start, fwdErr)
+}
+
+func (ps *proxyService) recordHTTPResult(client *ClientSession, start time.Time, fwdErr error) {
 	// Record metrics.
 	if ps.metrics != nil {
-		status := "success"
 		if fwdErr != nil {
-			status = "error"
+			ps.reqHTTPErrorCounter.Inc()
+		} else {
+			ps.reqHTTPSuccessCounter.Inc()
 		}
-		ps.metrics.RequestsTotal.WithLabelValues("http", status).Inc()
 		ps.metrics.RequestDurationSeconds.Observe(time.Since(start).Seconds())
 	}
 
+	atomic.AddUint64(&client.Requests, 1)
 	if ps.stats != nil {
 		atomic.AddUint64(&ps.stats.Requests, 1)
 	}
 }
 
-// forwardHTTP forwards an HTTP request through the tunnel to the client.
+// A lost response does not tell us whether the backend already acted.
+func retryablePooledRequest(r *http.Request) bool {
+	if r.Body != nil && r.Body != http.NoBody {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+// forwardHTTP forwards an HTTP request through the tunnel to the client,
+// reusing persistent HTTP/1.1 keep-alive streams from client's pool whenever
+// the client opts in with X-Wormhole-Stream-Keepalive: 1.
 func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter, r *http.Request, start time.Time) error {
-	// Open stream to client.
-	stream, err := client.Mux.OpenStreamContext(r.Context())
+	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
+
+	outReq := *r
+	outReq.Close = false
+	outReq.Header = cloneAndCleanRequestHeaders(r)
+
+	psStream, resp, err := ps.roundTripStream(client, tunnelID, r, &outReq)
 	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
-	}
-	defer stream.Close()
-
-	// Send stream request metadata.
-	if sendErr := ps.sendStreamRequest(stream, client, r); sendErr != nil {
-		return sendErr
+		return err
 	}
 
-	// Write raw HTTP request to stream.
-	if writeErr := r.Write(stream); writeErr != nil {
-		return fmt.Errorf("write http request: %w", writeErr)
-	}
+	streamReusable := client.httpReuse && resp.Header.Get(headerStreamKeepalive) == "1"
+	resp.Header.Del(headerStreamKeepalive)
 
-	// Read response from stream and write back to client.
-	resp, err := http.ReadResponse(bufio.NewReader(stream), r)
-	if err != nil {
-		return fmt.Errorf("read response: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// Copy response headers.
+	// Copy response headers (stripping hop-by-hop headers).
 	copyHeaders(w.Header(), resp.Header)
 
 	// Add tunnel headers.
@@ -248,36 +408,111 @@ func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter
 
 	// Write status code and body.
 	w.WriteHeader(resp.StatusCode)
-	written, copyErr := copyWithPooledBuffer(w, resp.Body)
+
+	var (
+		written int64
+		copyErr error
+	)
+	flusher, canFlush := w.(http.Flusher)
+	isStreaming := resp.ContentLength == -1 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if isStreaming && canFlush {
+		written, copyErr = copyAndFlush(w, resp.Body, flusher)
+	} else {
+		written, copyErr = copyWithPooledBuffer(w, resp.Body)
+	}
 	if copyErr != nil {
-		// Most commonly a client that disconnected mid-response; not
-		// actionable, but worth a debug trace rather than silently
-		// discarding it.
 		log.Debug().Err(copyErr).Str("host", r.Host).Msg("Copy response body to client failed")
 	}
 
-	// Update stats.
-	atomic.AddUint64(&client.BytesOut, uint64(written)) // #nosec G115 -- written from io.Copy is always non-negative
-	if ps.metrics != nil {
-		ps.metrics.BytesTransferredTotal.WithLabelValues("out").Add(float64(written))
+	closeErr := resp.Body.Close()
+
+	ps.recordHTTPBytes(client, written, r.ContentLength)
+
+	if streamReusable && copyErr == nil && closeErr == nil && !resp.Close &&
+		resp.StatusCode != http.StatusSwitchingProtocols && !psStream.stream.IsClosed() {
+		psStream.idleSince = time.Now()
+		if !client.putHTTPStream(tunnelID, psStream) {
+			closePooledHTTPStream(psStream)
+		}
+	} else {
+		closePooledHTTPStream(psStream)
 	}
 
 	return nil
 }
 
+func (ps *proxyService) recordHTTPBytes(client *ClientSession, written, contentLength int64) {
+	// Update stats & metrics consistently with atomic operations.
+	atomic.AddUint64(&client.BytesOut, uint64(written)) // #nosec G115 -- written is always non-negative
+	if ps.stats != nil {
+		atomic.AddUint64(&ps.stats.BytesOut, uint64(written)) // #nosec G115 -- written is always non-negative
+	}
+	if ps.bytesOutCounter != nil {
+		ps.bytesOutCounter.Add(float64(written))
+	}
+	if contentLength > 0 {
+		reqBytes := uint64(contentLength) // #nosec G115 -- checked > 0
+		atomic.AddUint64(&client.BytesIn, reqBytes)
+		if ps.stats != nil {
+			atomic.AddUint64(&ps.stats.BytesIn, reqBytes)
+		}
+		if ps.bytesInCounter != nil {
+			ps.bytesInCounter.Add(float64(reqBytes))
+		}
+	}
+}
+
+func (ps *proxyService) roundTripStream(client *ClientSession, tunnelID string, r, outReq *http.Request) (*pooledHTTPStream, *http.Response, error) {
+	if pooled := client.popHTTPStream(tunnelID); pooled != nil {
+		resp, err := pooled.exchange(outReq)
+		if err == nil {
+			return pooled, resp, nil
+		}
+		closePooledHTTPStream(pooled)
+		if !retryablePooledRequest(r) {
+			return nil, nil, err
+		}
+	}
+	stream, err := client.Mux.OpenStreamContext(r.Context())
+	if err != nil {
+		return nil, nil, fmt.Errorf("open stream: %w", err)
+	}
+	fresh := &pooledHTTPStream{stream: stream, br: getBufioReader(stream), bw: getBufioWriter(stream)}
+	if sendErr := ps.sendStreamRequestTo(fresh.bw, tunnelID, r); sendErr != nil {
+		closePooledHTTPStream(fresh)
+		return nil, nil, sendErr
+	}
+	resp, err := fresh.exchange(outReq)
+	if err != nil {
+		closePooledHTTPStream(fresh)
+		return nil, nil, err
+	}
+	return fresh, resp, nil
+}
+
+func (s *pooledHTTPStream) exchange(req *http.Request) (*http.Response, error) {
+	if err := req.Write(s.bw); err != nil {
+		return nil, fmt.Errorf("write http request: %w", err)
+	}
+	if err := s.bw.Flush(); err != nil {
+		return nil, fmt.Errorf("flush http request: %w", err)
+	}
+	return http.ReadResponse(s.br, req)
+}
+
 // handleWebSocket upgrades the connection to WebSocket and proxies bidirectionally.
-func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWriter, r *http.Request) {
+func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWriter, r *http.Request) error {
 	// Hijack the connection.
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "WebSocket not supported", http.StatusInternalServerError)
-		return
+		return errors.New("websocket hijack not supported")
 	}
 
 	clientConn, buf, err := hijacker.Hijack()
 	if err != nil {
 		log.Error().Err(err).Msg("Hijack failed")
-		return
+		return fmt.Errorf("hijack: %w", err)
 	}
 	defer clientConn.Close()
 
@@ -285,63 +520,113 @@ func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWr
 	stream, streamErr := client.Mux.OpenStreamContext(r.Context())
 	if streamErr != nil {
 		log.Error().Err(streamErr).Msg("Open stream for WebSocket failed")
-		return
+		return fmt.Errorf("open websocket stream: %w", streamErr)
 	}
 	defer stream.Close()
 
 	// Send stream request.
 	if sendErr := ps.sendStreamRequest(stream, client, r); sendErr != nil {
 		log.Error().Err(sendErr).Msg("Send stream request for WebSocket failed")
-		return
+		return sendErr
 	}
 
 	// Write the original HTTP upgrade request to the tunnel stream.
-	if writeErr := r.Write(stream); writeErr != nil {
+	req := r.Clone(r.Context())
+	setForwardingHeaders(r, req.Header)
+	if writeErr := req.Write(stream); writeErr != nil {
 		log.Error().Err(writeErr).Msg("Write WebSocket upgrade request failed")
-		return
+		return fmt.Errorf("write websocket upgrade: %w", writeErr)
 	}
 
 	// Flush any buffered data.
+	var bufferedIn uint64
 	if buf.Reader.Buffered() > 0 {
 		buffered := make([]byte, buf.Reader.Buffered())
-		if _, readErr := buf.Read(buffered); readErr == nil {
-			_, _ = stream.WriteContext(r.Context(), buffered)
+		if n, readErr := buf.Read(buffered); readErr == nil && n > 0 {
+			if wn, wErr := stream.WriteContext(r.Context(), buffered[:n]); wErr == nil {
+				bufferedIn = uint64(wn) // #nosec G115 -- wn >= 0
+			}
 		}
 	}
 
-	// Bidirectional proxy. As in handleTCPConnection, close the
-	// *write* side of each direction as soon as its io.Copy finishes, so
-	// the other direction's blocked Read unblocks immediately instead of
-	// leaking a goroutine until the deferred closes above happen to run.
-	// (Closing what a direction *read* from — instead of what it *wrote*
-	// to — would leave the peer goroutine's Read with nothing to wake it
-	// up, deadlocking both.)
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	var bytesOut, bytesIn int64
 	go func() {
 		defer wg.Done()
-		if _, copyErr := copyWithPooledBuffer(clientConn, stream); copyErr != nil {
+		n, copyErr := copyWithPooledBuffer(clientConn, stream)
+		bytesOut = n
+		if copyErr != nil {
 			log.Debug().Err(copyErr).Msg("WebSocket copy stream->client failed")
+			_ = clientConn.Close()
+			_ = stream.Close()
+			return
 		}
-		_ = clientConn.Close()
+		closeWriteOrClose(clientConn)
 	}()
 
 	go func() {
 		defer wg.Done()
-		if _, copyErr := copyWithPooledBuffer(stream, clientConn); copyErr != nil {
+		n, copyErr := copyWithPooledBuffer(stream, clientConn)
+		bytesIn = n
+		if copyErr != nil {
 			log.Debug().Err(copyErr).Msg("WebSocket copy client->stream failed")
+			_ = stream.Close()
+			_ = clientConn.Close()
+			return
 		}
-		_ = stream.Close()
+		closeWriteOrClose(stream)
 	}()
 
 	wg.Wait()
+
+	totalOut := uint64(bytesOut)            // #nosec G115 -- bytesOut >= 0
+	totalIn := bufferedIn + uint64(bytesIn) // #nosec G115 -- bytesIn >= 0
+	ps.recordBytes(client, totalIn, totalOut)
+	return nil
+}
+
+// recordBytes updates per-client, global, and Prometheus byte counters.
+func (ps *proxyService) recordBytes(client *ClientSession, bytesIn, bytesOut uint64) {
+	if bytesIn > 0 {
+		atomic.AddUint64(&client.BytesIn, bytesIn)
+		if ps.stats != nil {
+			atomic.AddUint64(&ps.stats.BytesIn, bytesIn)
+		}
+		if ps.bytesInCounter != nil {
+			ps.bytesInCounter.Add(float64(bytesIn))
+		}
+	}
+	if bytesOut > 0 {
+		atomic.AddUint64(&client.BytesOut, bytesOut)
+		if ps.stats != nil {
+			atomic.AddUint64(&ps.stats.BytesOut, bytesOut)
+		}
+		if ps.bytesOutCounter != nil {
+			ps.bytesOutCounter.Add(float64(bytesOut))
+		}
+	}
+}
+
+// closeWriteOrClose performs a TCP-style half-close when supported, falling
+// back to a full Close on transports (such as net.Pipe) without CloseWrite.
+func closeWriteOrClose(c io.Closer) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); err == nil {
+			return
+		}
+	}
+	_ = c.Close()
 }
 
 // sendStreamRequest sends the stream metadata to the tunnel client.
 func (ps *proxyService) sendStreamRequest(stream *tunnel.Stream, client *ClientSession, r *http.Request) error {
 	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
+	return ps.sendStreamRequestTo(stream, tunnelID, r)
+}
 
+func (ps *proxyService) sendStreamRequestTo(w io.Writer, tunnelID string, r *http.Request) error {
 	streamReq := proto.NewStreamRequest(tunnelID, generateID(), r.RemoteAddr, proto.ProtocolHTTP)
 	streamReq.StreamRequest.HTTPMetadata = &proto.HTTPMetadata{
 		Method:        r.Method,
@@ -351,39 +636,32 @@ func (ps *proxyService) sendStreamRequest(stream *tunnel.Stream, client *ClientS
 		ContentLength: r.ContentLength,
 	}
 
-	return proto.WriteControlMessage(stream, streamReq)
+	return proto.WriteControlMessage(w, streamReq)
 }
 
 // resolveTunnelID determines which of the client's registered tunnels a
-// given request targets, so the client can dispatch to the correct local
-// backend in multi-tunnel mode. Matching precedence mirrors Router.Route:
-// custom hostname > subdomain > longest path prefix. When the client has
-// registered exactly one tunnel, that tunnel is used unconditionally
-// (covers the common single-tunnel case without requiring exact route
-// bookkeeping). Returns "" when no unambiguous match is found, in which
-// case the client falls back to its single configured local port.
+// given request targets, with a zero-allocation fast path for 0 or 1 tunnels.
 func (ps *proxyService) resolveTunnelID(client *ClientSession, host, path string) string {
 	client.mu.Lock()
+	switch len(client.Tunnels) {
+	case 0:
+		client.mu.Unlock()
+		return ""
+	case 1:
+		id := client.Tunnels[0].ID
+		client.mu.Unlock()
+		return id
+	}
 	tunnels := make([]*TunnelInfo, len(client.Tunnels))
 	copy(tunnels, client.Tunnels)
 	client.mu.Unlock()
 
-	if len(tunnels) == 0 {
-		return ""
-	}
-	if len(tunnels) == 1 {
-		return tunnels[0].ID
-	}
-
-	host = strings.ToLower(host)
-	if idx := strings.LastIndex(host, ":"); idx != -1 {
-		host = host[:idx]
-	}
+	host = strings.ToLower(stripPort(host))
 
 	if id := matchTunnelByHostname(tunnels, host); id != "" {
 		return id
 	}
-	if id := matchTunnelBySubdomain(tunnels, host, ps.cfg.Domain); id != "" {
+	if id := matchTunnelBySubdomainSuffix(tunnels, host, ps.subdomainSuffix); id != "" {
 		return id
 	}
 	return matchTunnelByPathPrefix(tunnels, path)
@@ -400,15 +678,11 @@ func matchTunnelByHostname(tunnels []*TunnelInfo, host string) string {
 	return ""
 }
 
-// matchTunnelBySubdomain returns the ID of the tunnel whose Subdomain
-// matches the label of host under domain, or "" if host isn't a subdomain
-// of domain or no tunnel claims that label.
-func matchTunnelBySubdomain(tunnels []*TunnelInfo, host, domain string) string {
-	suffix := "." + strings.ToLower(domain)
-	if !strings.HasSuffix(host, suffix) {
+func matchTunnelBySubdomainSuffix(tunnels []*TunnelInfo, host, suffix string) string {
+	sub := extractSubdomainWithSuffix(host, suffix)
+	if sub == "" {
 		return ""
 	}
-	sub := host[:len(host)-len(suffix)]
 	for _, t := range tunnels {
 		if t.Subdomain != "" && strings.EqualFold(t.Subdomain, sub) {
 			return t.ID
@@ -439,8 +713,19 @@ func matchTunnelByPathPrefix(tunnels []*TunnelInfo, path string) string {
 	return ""
 }
 
-// notFound returns a styled 404 page.
+// notFound returns a JSON 404 when the client prefers application/json,
+// or a styled HTML 404 page otherwise.
 func (ps *proxyService) notFound(w http.ResponseWriter, r *http.Request) {
+	if prefersJSON(r.Header.Get("Accept")) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error": "tunnel not found",
+			"host":  r.Host,
+		})
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusNotFound)
 	safeHost := html.EscapeString(r.Host)
@@ -453,6 +738,19 @@ func (ps *proxyService) notFound(w http.ResponseWriter, r *http.Request) {
 <p style="color:#8b949e;font-size:14px">Make sure your Wormhole client is running.</p>
 </body>
 </html>`, safeHost)
+}
+
+func prefersJSON(accept string) bool {
+	if accept == "" {
+		return false
+	}
+	lower := strings.ToLower(accept)
+	jsonIdx := strings.Index(lower, "application/json")
+	if jsonIdx == -1 {
+		return false
+	}
+	htmlIdx := strings.Index(lower, "text/html")
+	return htmlIdx == -1 || jsonIdx < htmlIdx
 }
 
 // validateClusterNodeAddr rejects anything that isn't a bare "host:port"
@@ -492,24 +790,33 @@ func (ps *proxyService) proxyToNode(nodeAddr string, w http.ResponseWriter, r *h
 		http.Error(w, "cluster routing error", http.StatusBadGateway)
 		return
 	}
-	// nodeAddr is validated above to be a bare host:port pair announced by
-	// a trusted cluster peer (see validateClusterNodeAddr); gosec's G704
-	// taint rule has no concept of sanitizers for this check (its own
-	// sanitizer list is empty by design — see securego/gosec
-	// analyzers/ssrf.go) so it cannot recognize that validation and always
-	// flags any *http.Request-derived value reaching NewSingleHostReverseProxy.
-	target := &url.URL{Scheme: schemeHTTP, Host: net.JoinHostPort(host, port)} // #nosec G704 -- nodeAddr validated above; see comment
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	if ps.cfg.ClusterSecret != "" {
-		originalDirector := proxy.Director
-		proxy.Director = func(req *http.Request) {
-			originalDirector(req)
-			req.Header.Set(clusterSecretHeader, ps.cfg.ClusterSecret)
+	var proxy *httputil.ReverseProxy
+	if v, ok := ps.nodeProxies.Load(nodeAddr); ok {
+		proxy = v.(*httputil.ReverseProxy)
+	} else {
+		// nodeAddr is validated above to be a bare host:port pair announced by
+		// a trusted cluster peer (see validateClusterNodeAddr); gosec's G704
+		// taint rule has no concept of sanitizers for this check.
+		target := &url.URL{Scheme: schemeHTTP, Host: net.JoinHostPort(host, port)} // #nosec G704 -- nodeAddr validated above
+		rp := httputil.NewSingleHostReverseProxy(target)
+		rp.Transport = ps.proxyTransport
+		// Rebuild the boundary headers after ReverseProxy strips hop headers.
+		// In particular Connection must not be able to suppress the peer secret.
+		rp.Director = nil
+		rp.Rewrite = func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = pr.In.Host
+			setForwardingHeaders(pr.In, pr.Out.Header)
+			if ps.cfg.ClusterSecret != "" {
+				pr.Out.Header.Set(clusterSecretHeader, ps.cfg.ClusterSecret)
+			}
 		}
-	}
-	proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
-		log.Error().Err(proxyErr).Str("node_addr", nodeAddr).Msg("Cluster: cross-node proxy error")
-		http.Error(rw, "cluster proxy error", http.StatusBadGateway)
+		rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
+			log.Error().Err(proxyErr).Str("node_addr", nodeAddr).Msg("Cluster: cross-node proxy error")
+			http.Error(rw, "cluster proxy error", http.StatusBadGateway)
+		}
+		actual, _ := ps.nodeProxies.LoadOrStore(nodeAddr, rp)
+		proxy = actual.(*httputil.ReverseProxy)
 	}
 
 	proxy.ServeHTTP(w, r)
@@ -538,20 +845,22 @@ func (ps *proxyService) verifyClusterSecret(w http.ResponseWriter, r *http.Reque
 		r.Header.Del(clusterSecretHeader)
 		return true
 	}
-	got := r.Header.Get(clusterSecretHeader)
-	if got == "" {
+	values := r.Header.Values(clusterSecretHeader)
+	r.Header.Del(clusterSecretHeader)
+	if len(values) == 0 {
 		return true
 	}
-	if subtle.ConstantTimeCompare([]byte(got), []byte(ps.cfg.ClusterSecret)) != 1 {
+	if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(ps.cfg.ClusterSecret)) != 1 {
 		log.Warn().Str("remote", r.RemoteAddr).Msg("Cluster: rejected request with invalid cluster secret")
 		http.Error(w, "invalid cluster credentials", http.StatusForbidden)
 		return false
 	}
-	// Verified genuine peer hop: strip the secret so it is not relayed
-	// further into the tunnel client's local service.
-	r.Header.Del(clusterSecretHeader)
+	// This request-local decision cannot be supplied as an HTTP header.
+	*r = *r.WithContext(context.WithValue(r.Context(), verifiedPeerKey{}, true))
 	return true
 }
+
+type verifiedPeerKey struct{}
 
 // tryAcquireStreamSlot reserves one concurrent data-plane stream slot for
 // client, enforcing both cfg.MaxConcurrentStreams (global) and
@@ -628,20 +937,32 @@ func (ps *proxyService) ServeTCPTunnel(ln net.Listener, client *ClientSession, t
 			continue
 		}
 
-		go ps.handleTCPConnection(conn, client, tunnelID)
+		// Acquire the stream slot BEFORE spawning a goroutine so a TCP flood
+		// fails fast with zero goroutine allocation.
+		release, slotErr := ps.tryAcquireStreamSlot(client)
+		if slotErr != nil {
+			log.Warn().Str("client", client.ID).Msg("TCP tunnel connection rejected: concurrent stream limit reached")
+			_ = conn.Close()
+			continue
+		}
+
+		go ps.handleTCPConnectionWithSlot(conn, client, tunnelID, release)
 	}
 }
 
 // handleTCPConnection handles a single raw TCP connection by proxying it through the tunnel.
 func (ps *proxyService) handleTCPConnection(conn net.Conn, client *ClientSession, tunnelID string) {
-	defer conn.Close()
-
-	// Bound concurrent TCP tunnel streams before opening one.
 	release, slotErr := ps.tryAcquireStreamSlot(client)
 	if slotErr != nil {
 		log.Warn().Str("client", client.ID).Msg("TCP tunnel connection rejected: concurrent stream limit reached")
+		_ = conn.Close()
 		return
 	}
+	ps.handleTCPConnectionWithSlot(conn, client, tunnelID, release)
+}
+
+func (ps *proxyService) handleTCPConnectionWithSlot(conn net.Conn, client *ClientSession, tunnelID string, release func()) {
+	defer conn.Close()
 	defer release()
 
 	// Open stream to client.
@@ -653,71 +974,149 @@ func (ps *proxyService) handleTCPConnection(conn net.Conn, client *ClientSession
 	defer stream.Close()
 
 	// Send stream request. TunnelID lets the client dispatch to the
-	// correct local port in multi-tunnel mode (see Client.resolveLocalAddr).
+	// correct local port in multi-tunnel mode.
 	streamReq := proto.NewStreamRequest(tunnelID, generateID(), conn.RemoteAddr().String(), proto.ProtocolTCP)
 	if err := proto.WriteControlMessage(stream, streamReq); err != nil {
 		return
 	}
 
-	// Bidirectional proxy. tunnel.Stream has no CloseWrite/CloseRead, so
-	// the only way to unblock a still-running direction once its peer
-	// direction has errored out is to close both ends: waiting
-	// on just the first-to-finish direction and relying on the deferred
-	// conn.Close()/stream.Close() at function return left the other
-	// direction's io loop running (and its goroutine leaked past this
-	// function's scope) until that deferred close happened to land.
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		bytesIn  int64
+		bytesOut int64
+	)
 	wg.Add(2)
 
-	go func() {
-		defer wg.Done()
-		bufPtr := copyBufPool.Get().(*[]byte)
-		defer copyBufPool.Put(bufPtr)
-		buf := *bufPtr
-		for {
-			n, readErr := conn.Read(buf)
-			if readErr != nil {
-				break
-			}
-			if _, writeErr := stream.Write(buf[:n]); writeErr != nil {
-				break
-			}
-		}
-		_ = stream.Close()
-	}()
-
-	go func() {
-		defer wg.Done()
-		bufPtr := copyBufPool.Get().(*[]byte)
-		defer copyBufPool.Put(bufPtr)
-		buf := *bufPtr
-		for {
-			n, readErr := stream.Read(buf)
-			if readErr != nil {
-				break
-			}
-			if _, writeErr := conn.Write(buf[:n]); writeErr != nil {
-				break
-			}
-		}
-		_ = conn.Close()
-	}()
+	go func() { defer wg.Done(); bytesIn = relayTCP(stream, conn) }()
+	go func() { defer wg.Done(); bytesOut = relayTCP(conn, stream) }()
 
 	wg.Wait()
+	ps.recordBytes(client, uint64(bytesIn), uint64(bytesOut)) // #nosec G115 -- non-negative
 }
 
-// isWebSocketUpgrade checks if the request is a WebSocket upgrade.
+// On EOF preserve the reverse direction until its response has drained.
+func relayTCP(dst io.WriteCloser, src io.ReadCloser) int64 {
+	n, err := copyWithPooledBuffer(dst, src)
+	if err == nil {
+		closeWriteOrClose(dst)
+	} else {
+		_ = dst.Close()
+		_ = src.Close()
+	}
+	return n
+}
+
+// isWebSocketUpgrade checks if the request is a WebSocket upgrade across all
+// Connection header values (handles multiple Connection lines and token lists).
 func isWebSocketUpgrade(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// copyHeaders copies HTTP headers from src to dst.
-func copyHeaders(dst, src http.Header) {
-	for k, vv := range src {
-		// Skip hop-by-hop headers.
+// connectionHeaderTokens extracts lowercased header names nominated as
+// hop-by-hop via one or more Connection header values.
+func connectionHeaderTokens(h http.Header) map[string]struct{} {
+	connVals := h.Values("Connection")
+	if len(connVals) == 0 {
+		return nil
+	}
+	var tokens map[string]struct{}
+	for _, v := range connVals {
+		for _, part := range strings.Split(v, ",") {
+			if tok := strings.ToLower(strings.TrimSpace(part)); tok != "" {
+				if tokens == nil {
+					tokens = make(map[string]struct{})
+				}
+				tokens[tok] = struct{}{}
+			}
+		}
+	}
+	return tokens
+}
+
+// cloneAndCleanRequestHeaders clones r.Header while stripping hop-by-hop
+// headers (including headers listed in Connection) and injecting standard
+// forwarding headers so Connection: close from public callers never tears down
+// a pooled keep-alive tunnel stream.
+func cloneAndCleanRequestHeaders(r *http.Request) http.Header {
+	connTokens := connectionHeaderTokens(r.Header)
+	out := make(http.Header, len(r.Header)+4)
+	for k, vv := range r.Header {
 		if isHopByHop(k) {
 			continue
+		}
+		if connTokens != nil {
+			if _, skip := connTokens[strings.ToLower(k)]; skip {
+				continue
+			}
+		}
+		cp := make([]string, len(vv))
+		copy(cp, vv)
+		out[k] = cp
+	}
+
+	setForwardingHeaders(r, out)
+	return out
+}
+
+func setForwardingHeaders(r *http.Request, out http.Header) {
+	trusted, _ := r.Context().Value(verifiedPeerKey{}).(bool)
+	for k := range out {
+		switch strings.ToLower(k) {
+		case "x-wormhole-cluster-secret", "x-wormhole-stream-keepalive", "forwarded", "x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host":
+			delete(out, k)
+		}
+	}
+	if trusted {
+		for _, name := range []string{"X-Real-IP", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host"} {
+			if value := r.Header.Get(name); value != "" {
+				out.Set(name, value)
+			}
+		}
+	}
+	if clientIP := extractIP(r.RemoteAddr); clientIP != "" {
+		if prior := out.Get("X-Forwarded-For"); prior != "" {
+			out.Set("X-Forwarded-For", prior+", "+clientIP)
+		} else {
+			out.Set("X-Forwarded-For", clientIP)
+		}
+		if out.Get("X-Real-IP") == "" {
+			out.Set("X-Real-IP", clientIP)
+		}
+	}
+	if out.Get("X-Forwarded-Proto") == "" {
+		if r.TLS != nil {
+			out.Set("X-Forwarded-Proto", "https")
+		} else {
+			out.Set("X-Forwarded-Proto", schemeHTTP)
+		}
+	}
+	if r.Host != "" && out.Get("X-Forwarded-Host") == "" {
+		out.Set("X-Forwarded-Host", r.Host)
+	}
+}
+
+// copyHeaders copies HTTP headers from src to dst, skipping hop-by-hop headers
+// and any header names nominated in src's Connection header.
+func copyHeaders(dst, src http.Header) {
+	connTokens := connectionHeaderTokens(src)
+	for k, vv := range src {
+		if isHopByHop(k) {
+			continue
+		}
+		if connTokens != nil {
+			if _, skip := connTokens[strings.ToLower(k)]; skip {
+				continue
+			}
 		}
 		for _, v := range vv {
 			dst.Add(k, v)
@@ -729,7 +1128,7 @@ func copyHeaders(dst, src http.Header) {
 func isHopByHop(header string) bool {
 	switch strings.ToLower(header) {
 	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-		"te", "trailers", "transfer-encoding":
+		"te", "trailers", "transfer-encoding", "upgrade":
 		return true
 	default:
 		return false

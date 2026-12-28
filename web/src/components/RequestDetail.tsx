@@ -6,19 +6,66 @@ import {
   formatBytes,
   getMethodColor,
   getStatusColor,
+  replayRecord,
   type RequestRecord,
 } from "../stores/requests";
 import JsonViewer from "./JsonViewer";
 
 type Tab = "headers" | "payload" | "response";
 
+function shellEscape(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function buildCurlCommand(rec: RequestRecord): string {
+  const parts: string[] = ["curl", "-i", "-X", shellEscape(rec.method)];
+  const headers = rec.headers || {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "content-length" || lower === "host") continue;
+    parts.push("-H", shellEscape(`${k}: ${v}`));
+  }
+  if (rec.body) {
+    parts.push("--data-raw", shellEscape(rec.body));
+  }
+  parts.push("--", shellEscape(rec.url));
+  return parts.join(" ");
+}
+
 const RequestDetail: Component = () => {
   const record = useSelectedRecord();
   const selectedId = useSelectedId();
   const [activeTab, setActiveTab] = createSignal<Tab>("headers");
+  const [copied, setCopied] = createSignal(false);
+  const [replaying, setReplaying] = createSignal(false);
+  const [replayFeedback, setReplayFeedback] = createSignal<{ ok: boolean; text: string } | null>(null);
 
   // Non-null accessor — only used inside the inner <Show> guard.
   const r = createMemo<RequestRecord>(() => record()!);
+
+  const handleCopyCurl = async () => {
+    try {
+      await navigator.clipboard.writeText(buildCurlCommand(r()));
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch (e) {
+      console.error("Failed to copy cURL command:", e);
+    }
+  };
+
+  const handleReplay = async () => {
+    const id = r().id;
+    setReplaying(true);
+    setReplayFeedback(null);
+    const res = await replayRecord(id);
+    setReplaying(false);
+    if (res.success) {
+      setReplayFeedback({ ok: true, text: `Replayed (${res.status ?? 200})` });
+    } else {
+      setReplayFeedback({ ok: false, text: res.error || "Replay failed" });
+    }
+    window.setTimeout(() => setReplayFeedback(null), 4000);
+  };
 
   return (
     <Show
@@ -55,6 +102,23 @@ const RequestDetail: Component = () => {
               <span class="font-mono text-sm text-[var(--color-text-primary)] truncate flex-1">
                 {r().url}
               </span>
+              <div class="flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyCurl}
+                  class="px-2.5 py-1 text-[11px] font-medium rounded border border-[var(--color-border-default)] bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] transition-colors"
+                >
+                  {copied() ? "Copied!" : "Copy as cURL"}
+                </button>
+                <button
+                  type="button"
+                  disabled={replaying()}
+                  onClick={handleReplay}
+                  class="px-2.5 py-1 text-[11px] font-medium rounded bg-[var(--color-accent-blue)] text-[var(--color-bg-primary)] hover:opacity-90 disabled:opacity-50 transition-opacity"
+                >
+                  {replaying() ? "Replaying..." : "Replay"}
+                </button>
+              </div>
             </div>
             <div class="flex items-center gap-4 text-xs text-[var(--color-text-secondary)]">
               <span>
@@ -69,7 +133,26 @@ const RequestDetail: Component = () => {
                 <span class="text-[var(--color-text-muted)]">Host: </span>
                 <span class="font-mono">{r().host}</span>
               </span>
+              <Show when={replayFeedback()}>
+                {(fb) => (
+                  <span
+                    class={
+                      fb().ok
+                        ? "text-[var(--color-accent-green)] font-medium"
+                        : "text-[var(--color-accent-red)] font-medium"
+                    }
+                  >
+                    {fb().text}
+                  </span>
+                )}
+              </Show>
             </div>
+            <Show when={r().error}>
+              <div class="mt-3 px-3 py-2 rounded border border-[var(--color-accent-red)]/50 bg-[var(--color-accent-red)]/10 text-xs font-mono text-[var(--color-accent-red)] break-all">
+                <span class="font-semibold uppercase mr-1.5">Error:</span>
+                {r().error}
+              </div>
+            </Show>
           </div>
 
           {/* Tabs */}

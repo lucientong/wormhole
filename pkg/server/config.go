@@ -67,9 +67,8 @@ type Config struct {
 	// AutoTLSEmail is the email for Let's Encrypt registration.
 	AutoTLSEmail string
 
-	// TunnelTLSEnabled enables TLS for the tunnel control listener.
-	// When true, the tunnel listener is also wrapped with TLS.
-	// Defaults to the value of TLSEnabled if not explicitly set.
+	// TunnelTLSEnabled enables TLS for the tunnel control listener,
+	// independently of TLSEnabled (which governs the HTTP data-path listener).
 	TunnelTLSEnabled bool
 
 	// TCPPortRange is the range of ports for TCP tunnels.
@@ -142,7 +141,7 @@ type Config struct {
 	AuthTimeout time.Duration
 
 	// AdminToken is the token required to access the admin API.
-	// If empty, the admin API requires no authentication.
+	// If empty, only loopback addresses (127.0.0.1 / ::1) are allowed.
 	AdminToken string
 
 	// RateLimitEnabled enables authentication failure rate limiting.
@@ -158,7 +157,7 @@ type Config struct {
 	RateLimitBlockDuration time.Duration
 
 	// Persistence configures the storage backend for auth data.
-	// Options: "memory" (default), "sqlite"
+	// Options: "memory" (default), "sqlite", or "redis".
 	Persistence PersistenceType
 
 	// PersistencePath is the path to the SQLite database file.
@@ -286,7 +285,7 @@ type Config struct {
 // handful of labels an operator is most likely to want for their own
 // infrastructure rather than handing to whichever team registers first.
 func DefaultReservedSubdomains() []string {
-	return []string{"admin", "api", "www", "status", "metrics", "health"} //nolint:goconst // a word list, not a value duplicated by accident
+	return []string{"admin", "api", "www", "status", "metrics", "health"}
 }
 
 // DefaultConfig returns the default server configuration.

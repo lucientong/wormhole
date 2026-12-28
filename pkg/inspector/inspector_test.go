@@ -1,6 +1,10 @@
 package inspector
 
 import (
+	"bufio"
+	"bytes"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -223,4 +227,83 @@ func TestInspector_BodySizeLimit(t *testing.T) {
 	assert.Equal(t, int64(16), record.BodySize) // Original size recorded.
 	assert.Equal(t, 10, len(record.Body))       // Stored body truncated.
 	assert.Equal(t, "0123456789", record.Body)  // First 10 bytes.
+}
+
+func TestInspector_Capacity(t *testing.T) {
+	i := New(Config{MaxRecords: 42, EnableCapture: true})
+	assert.Equal(t, 42, i.Capacity())
+}
+
+func TestInspector_Wrap_DoesNotTruncateLargeBodyOnWire(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxBodySize = 16
+	i := New(cfg)
+
+	largeReq := bytes.Repeat([]byte("A"), 2048)
+	largeResp := bytes.Repeat([]byte("B"), 4096)
+
+	var downstreamGot []byte
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		downstreamGot, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write(largeResp)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/upload", bytes.NewReader(largeReq))
+	rr := httptest.NewRecorder()
+	i.Wrap(handler).ServeHTTP(rr, req)
+
+	// Downstream handler and client must receive 100% of bytes on the wire.
+	assert.Equal(t, largeReq, downstreamGot)
+	assert.Equal(t, largeResp, rr.Body.Bytes())
+	assert.Equal(t, http.StatusCreated, rr.Code)
+
+	// Stored record caps body preview at MaxBodySize while recording true wire sizes.
+	records := i.Records(1, 0)
+	require.Len(t, records, 1)
+	assert.Equal(t, int64(len(largeReq)), records[0].BodySize)
+	assert.Len(t, records[0].Body, 16)
+	require.NotNil(t, records[0].Response)
+	assert.Equal(t, int64(len(largeResp)), records[0].Response.BodySize)
+	assert.Len(t, records[0].Response.Body, 16)
+}
+
+type hijackableRecorder struct {
+	*httptest.ResponseRecorder
+	hijacked bool
+	flushed  bool
+}
+
+func (h *hijackableRecorder) Flush() {
+	h.flushed = true
+	h.ResponseRecorder.Flush()
+}
+
+func (h *hijackableRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.hijacked = true
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, bufio.NewReadWriter(bufio.NewReader(c1), bufio.NewWriter(c1)), nil
+}
+
+func TestResponseCapture_FlusherHijackerUnwrap(t *testing.T) {
+	base := &hijackableRecorder{ResponseRecorder: httptest.NewRecorder()}
+	rc := &responseCapture{
+		ResponseWriter: base,
+		maxBodySize:    1024,
+	}
+
+	assert.Same(t, base, rc.Unwrap())
+	rc.Flush()
+	assert.True(t, base.flushed)
+
+	conn, rw, err := rc.Hijack()
+	require.NoError(t, err)
+	require.NotNil(t, rw)
+	_ = conn.Close()
+	assert.True(t, base.hijacked)
+	assert.True(t, rc.hijacked)
+	assert.Equal(t, http.StatusSwitchingProtocols, rc.statusCode)
 }

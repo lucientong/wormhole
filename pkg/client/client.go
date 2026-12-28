@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -45,19 +47,54 @@ const (
 // in that list: the server has no UDP dataplane.
 const protocolUDP = "udp"
 
-// copyBufSize matches the buffer size io.Copy allocates internally by
-// default, so pooling it preserves throughput while avoiding a
-// fresh 32KB allocation on every proxied local<->tunnel connection.
-const copyBufSize = 32 * 1024
+// copyBufSize is the pooled buffer size for bidirectional proxying and HTTP
+// body copying, reducing syscall overhead on high-throughput streams.
+const copyBufSize = 64 * 1024
 
-// copyBufPool recycles the buffers dialAndProxy and proxyConnectConn use
-// for bidirectional proxying, reducing steady-state memory
-// footprint under many concurrent tunnel connections.
+// bufioBufSize is the pooled buffer size for HTTP/1.1 stream readers/writers.
+const bufioBufSize = 32 * 1024
+
+// copyBufPool recycles the buffers used for bidirectional proxying and body
+// streaming, reducing steady-state allocations under many concurrent streams.
 var copyBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, copyBufSize)
 		return &buf
 	},
+}
+
+var bufioReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, bufioBufSize)
+	},
+}
+
+var bufioWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, bufioBufSize)
+	},
+}
+
+func getBufReader(r io.Reader) *bufio.Reader {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putBufReader(br *bufio.Reader) {
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
+}
+
+func getBufWriter(w io.Writer) *bufio.Writer {
+	bw := bufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw
+}
+
+func putBufWriter(bw *bufio.Writer) {
+	bw.Reset(nil)
+	bufioWriterPool.Put(bw)
 }
 
 // copyWithPooledBuffer is a drop-in replacement for io.Copy that borrows
@@ -67,6 +104,82 @@ func copyWithPooledBuffer(dst io.Writer, src io.Reader) (int64, error) {
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
 	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
+// peekedReadCloser combines buffered peeked bytes with the remaining stream
+// while preserving Close() delegation to the underlying stream.
+type peekedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (p *peekedReadCloser) Close() error {
+	if p.closer != nil {
+		return p.closer.Close()
+	}
+	return nil
+}
+
+// cappedTeeReadCloser wraps an io.ReadCloser, passing 100% of bytes untouched
+// to the caller while capturing up to maxSize bytes for inspector display and
+// tracking the true total wire byte count.
+type cappedTeeReadCloser struct {
+	rc      io.ReadCloser
+	maxSize int64
+
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	total int64
+}
+
+func (c *cappedTeeReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		c.total += int64(n)
+		if c.maxSize > 0 && int64(c.buf.Len()) < c.maxSize {
+			rem := c.maxSize - int64(c.buf.Len())
+			if int64(n) <= rem {
+				c.buf.Write(p[:n])
+			} else {
+				c.buf.Write(p[:rem])
+			}
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *cappedTeeReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+func (c *cappedTeeReadCloser) captured() ([]byte, int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.buf.Len() == 0 {
+		return nil, c.total
+	}
+	cp := make([]byte, c.buf.Len())
+	copy(cp, c.buf.Bytes())
+	return cp, c.total
+}
+
+// flushingWriter wraps a *bufio.Writer and flushes after every Write so
+// streaming/SSE responses deliver chunks promptly across the tunnel stream.
+type flushingWriter struct {
+	bw *bufio.Writer
+}
+
+func (f *flushingWriter) Write(p []byte) (int, error) {
+	n, err := f.bw.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if flushErr := f.bw.Flush(); flushErr != nil {
+		return n, flushErr
+	}
+	return n, nil
 }
 
 // ActiveTunnel holds runtime state for a registered tunnel.
@@ -93,6 +206,10 @@ type Client struct {
 
 	relay *relayClient
 	p2p   *p2pSession
+
+	// Shared outbound HTTP transport and TCP dialer for local service forwarding.
+	localDialer   *net.Dialer
+	httpTransport *http.Transport
 
 	// Statistics, aggregated across both the relay and P2P data paths.
 	stats   Stats
@@ -124,11 +241,29 @@ type Stats struct {
 
 // NewClient creates a new client instance.
 func NewClient(config Config) *Client {
-	insp := inspector.New(inspector.DefaultConfig())
+	inspCfg := inspector.DefaultConfig()
+	inspCfg.EnableCapture = config.InspectorPort > 0
+	insp := inspector.New(inspCfg)
+
+	localDialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	httpTransport := &http.Transport{
+		DialContext:           localDialer.DialContext,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   256,
+		IdleConnTimeout:       90 * time.Second,
+		DisableCompression:    true,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+
 	c := &Client{
-		config:    config,
-		inspector: insp,
-		closeCh:   make(chan struct{}),
+		config:        config,
+		localDialer:   localDialer,
+		httpTransport: httpTransport,
+		inspector:     insp,
+		closeCh:       make(chan struct{}),
 	}
 
 	p2pSess := newP2PSession(config, c, c, c.closeCh)
@@ -183,13 +318,14 @@ type localForwarder interface {
 type streamConn = io.ReadWriteCloser
 
 func (c *Client) forwardToLocal(ctx context.Context, conn streamConn, req *proto.StreamRequest) {
-	// Use HTTP-aware forwarding when inspector is active and protocol is HTTP.
-	if req.Protocol == proto.ProtocolHTTP && c.inspector.IsEnabled() {
-		c.forwardHTTPWithInspect(ctx, conn, req)
+	// Use HTTP-aware keep-alive forwarding for all HTTP streams (both with
+	// and without inspector capture).
+	if req.Protocol == proto.ProtocolHTTP {
+		c.forwardHTTPStream(ctx, conn, req)
 		return
 	}
 
-	// Fallback: raw TCP bidirectional proxy.
+	// Raw TCP bidirectional proxy for non-HTTP protocols.
 	c.forwardRawTCP(ctx, conn, req)
 }
 
@@ -209,20 +345,18 @@ func (c *Client) forwardRawTCPWithReader(ctx context.Context, reader io.Reader, 
 func (c *Client) dialAndProxy(ctx context.Context, inReader io.Reader, outWriter io.Writer, sreq *proto.StreamRequest) {
 	localHost, localPort := c.relay.ResolveLocalAddr(sreq.TunnelID)
 	localAddr := net.JoinHostPort(localHost, fmt.Sprintf("%d", localPort))
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	localConn, err := dialer.DialContext(ctx, protocolTCP, localAddr)
+	localConn, err := c.localDialer.DialContext(ctx, protocolTCP, localAddr)
 	if err != nil {
 		log.Error().Err(err).Str("addr", localAddr).Msg("Connect to local failed")
-		// Nothing reads a StreamResponse on this path: for HTTP, the
-		// caller (proxy_service.forwardHTTP) expects raw HTTP response
-		// bytes and turns a read failure into its own 502; for raw
-		// TCP/WS/gRPC, outWriter is copied byte-for-byte to the public
-		// client's socket, so writing an encoded protobuf message here
-		// would leak framing garbage onto the wire instead of a normal
-		// half-open/closed connection. Just close and let the peer see
-		// EOF, exactly like any other upstream-unavailable failure.
 		return
 	}
+	c.proxyBidirectional(ctx, localConn, inReader, outWriter)
+}
+
+// proxyBidirectional copies between localConn and (inReader, outWriter),
+// running the local->tunnel direction on the caller goroutine to halve
+// goroutine spawn overhead per TCP/WS stream.
+func (c *Client) proxyBidirectional(ctx context.Context, localConn net.Conn, inReader io.Reader, outWriter io.Writer) {
 	defer localConn.Close()
 
 	stopCancelClose := context.AfterFunc(ctx, func() {
@@ -233,18 +367,11 @@ func (c *Client) dialAndProxy(ctx context.Context, inReader io.Reader, outWriter
 	})
 	defer stopCancelClose()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// InReader -> Local. When the remote side is done sending (EOF/error
-	// on inReader), half-close localConn's write side so the local
-	// service sees EOF and can finish responding, instead of leaving it
-	// blocked waiting for more input that will never arrive:
-	// without this, the "Local -> OutWriter" goroutine below could block
-	// forever on a local service that never closes its own connection,
-	// leaking both goroutines and localConn past dialAndProxy's return.
+	done := make(chan struct{})
+	// InReader -> Local. Half-close localConn's write side on EOF/error so
+	// the local service sees EOF and can finish responding.
 	go func() {
-		defer wg.Done()
+		defer close(done)
 		n, copyErr := copyWithPooledBuffer(localConn, inReader)
 		if n > 0 {
 			c.addBytesIn(uint64(n))
@@ -259,137 +386,347 @@ func (c *Client) dialAndProxy(ctx context.Context, inReader io.Reader, outWriter
 		}
 	}()
 
-	// Local -> OutWriter. When the local service is done responding,
-	// there's nothing left to proxy from it, so fully close localConn to
-	// unblock the InReader -> Local direction above (e.g. a blocked
-	// Write to a half-closed peer) instead of leaving it dangling until
-	// the remote side happens to close on its own.
-	go func() {
-		defer wg.Done()
-		n, copyErr := copyWithPooledBuffer(outWriter, localConn)
-		if n > 0 {
-			c.addBytesOut(uint64(n)) // #nosec G115
-		}
-		if copyErr != nil {
-			log.Debug().Err(copyErr).Msg("Copy local->tunnel failed")
-		}
-		_ = localConn.Close()
-	}()
+	// Local -> OutWriter on caller goroutine.
+	n, copyErr := copyWithPooledBuffer(outWriter, localConn)
+	if n > 0 {
+		c.addBytesOut(uint64(n)) // #nosec G115
+	}
+	if copyErr != nil {
+		log.Debug().Err(copyErr).Msg("Copy local->tunnel failed")
+	}
+	_ = localConn.Close()
 
-	wg.Wait()
+	<-done
 }
 
-// forwardHTTPWithInspect forwards an HTTP request through the tunnel with
-// traffic inspection. It parses the raw HTTP request from the stream,
-// forwards it to the local service via http.Transport, captures the
-// request/response pair in the inspector, and writes the response back.
+// isUpgradeRequest reports whether r requests an HTTP connection upgrade
+// (e.g. WebSocket).
+func isUpgradeRequest(r *http.Request) bool {
+	if r.Header.Get("Upgrade") == "" {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// forwardHTTPWithInspect is kept as an alias for forwardHTTPStream so
+// existing callers and tests continue to work seamlessly.
 func (c *Client) forwardHTTPWithInspect(ctx context.Context, stream streamConn, sreq *proto.StreamRequest) {
+	c.forwardHTTPStream(ctx, stream, sreq)
+}
+
+// forwardHTTPStream forwards one or more HTTP/1.1 requests over a persistent
+// tunnel stream using the shared pooled *http.Transport. Request and response
+// bodies are streamed end-to-end without truncation; when inspector capture is
+// enabled, bodies are tee-captured up to MaxBodySize with true wire sizes.
+func (c *Client) forwardHTTPStream(ctx context.Context, stream streamConn, sreq *proto.StreamRequest) {
 	localHost, localPort := c.relay.ResolveLocalAddr(sreq.TunnelID)
 	localAddr := net.JoinHostPort(localHost, fmt.Sprintf("%d", localPort))
 
-	start := time.Now()
-
-	// 1. Parse the raw HTTP request from the stream.
-	br := bufio.NewReader(stream)
-	httpReq, err := http.ReadRequest(br)
-	if err != nil {
-		log.Debug().Err(err).Msg("HTTP parse failed, falling back to raw TCP")
-		// Cannot parse HTTP — write back whatever buffered data plus the
-		// rest of the stream through raw TCP. Create a composite reader
-		// from buffered data + remaining stream.
-		buffered := br.Buffered()
-		if buffered > 0 {
-			peeked, _ := br.Peek(buffered)
-			combined := io.MultiReader(bytes.NewReader(peeked), stream)
-			c.forwardRawTCPWithReader(ctx, combined, stream, sreq)
-		} else {
-			c.forwardRawTCP(ctx, stream, sreq)
+	br := getBufReader(stream)
+	bw := getBufWriter(stream)
+	brReleased := false
+	bwReleased := false
+	releaseBufs := func() {
+		if !brReleased {
+			putBufReader(br)
+			brReleased = true
 		}
-		return
+		if !bwReleased {
+			putBufWriter(bw)
+			bwReleased = true
+		}
 	}
+	defer releaseBufs()
+
+	for reqCount := 0; ; reqCount++ {
+		httpReq, err := http.ReadRequest(br)
+		if err != nil {
+			if reqCount > 0 || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return
+			}
+			// Parse error on first request: fall back to raw TCP with any
+			// already-buffered bytes preserved and Close() still delegated
+			// to stream.
+			log.Debug().Err(err).Msg("HTTP parse failed, falling back to raw TCP")
+			buffered := br.Buffered()
+			var peeked []byte
+			if buffered > 0 {
+				raw, _ := br.Peek(buffered)
+				peeked = make([]byte, len(raw))
+				copy(peeked, raw)
+			}
+			releaseBufs()
+			if len(peeked) > 0 {
+				combined := &peekedReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(peeked), stream),
+					closer: stream,
+				}
+				c.forwardRawTCPWithReader(ctx, combined, stream, sreq)
+			} else {
+				c.forwardRawTCP(ctx, stream, sreq)
+			}
+			return
+		}
+
+		// handleStream already counted the first request on the stream; count
+		// every subsequent keep-alive request here.
+		if reqCount > 0 {
+			c.addRequest()
+		}
+
+		// WebSocket / Upgrade passthrough: dial local TCP directly, forward
+		// the upgrade request verbatim, and hand off to raw bidirectional proxy
+		// without setting X-Wormhole-Stream-Keepalive.
+		if isUpgradeRequest(httpReq) {
+			buffered := br.Buffered()
+			var peeked []byte
+			if buffered > 0 {
+				raw, _ := br.Peek(buffered)
+				peeked = make([]byte, len(raw))
+				copy(peeked, raw)
+			}
+			releaseBufs()
+			c.forwardUpgradeRequest(ctx, httpReq, peeked, stream, localAddr)
+			return
+		}
+
+		reusable := c.roundTripAndWrite(ctx, httpReq, bw, localAddr)
+		_ = httpReq.Body.Close()
+		if !reusable {
+			return
+		}
+	}
+}
+
+// forwardUpgradeRequest dials the local service directly, writes the HTTP
+// upgrade request (plus any already-buffered bytes from the tunnel stream),
+// and hands off to raw bidirectional proxying.
+func (c *Client) forwardUpgradeRequest(ctx context.Context, httpReq *http.Request, peeked []byte, stream streamConn, localAddr string) {
 	defer httpReq.Body.Close()
 
-	// 2. Read request body for inspection, capped at MaxBodySize+1:
-	// this also becomes the body forwarded to the local service below, so
-	// enabling the inspector trades unbounded body size for a bounded
-	// memory footprint — consistent with Inspector.Wrap's same trade-off
-	// and with the "limited by MaxBodySize" comment this code already
-	// claimed to implement (previously untrue: io.ReadAll had no cap and
-	// could OOM on a large upload).
-	maxBody := c.inspector.MaxBodySize()
-	var reqBody []byte
-	if httpReq.Body != nil {
-		reqBody, _ = io.ReadAll(io.LimitReader(httpReq.Body, maxBody+1))
+	localConn, err := c.localDialer.DialContext(ctx, protocolTCP, localAddr)
+	if err != nil {
+		log.Error().Err(err).Str("addr", localAddr).Msg("Connect to local failed for upgrade request")
+		return
 	}
 
-	// Track bytes in.
-	c.addBytesIn(uint64(len(reqBody)))
+	if err := httpReq.Write(localConn); err != nil {
+		log.Debug().Err(err).Str("addr", localAddr).Msg("Write upgrade request to local failed")
+		_ = localConn.Close()
+		return
+	}
 
-	// 3. Prepare the request for forwarding to local service.
+	var inReader io.Reader = stream
+	if len(peeked) > 0 {
+		inReader = &peekedReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(peeked), stream),
+			closer: stream,
+		}
+	}
+	c.proxyBidirectional(ctx, localConn, inReader, stream)
+}
+
+// roundTripAndWrite executes a single HTTP/1.1 request against localAddr via
+// the shared pooled transport and writes the response to bw. It returns true
+// when the tunnel stream is safe to reuse for the next HTTP/1.1 request.
+func (c *Client) roundTripAndWrite(ctx context.Context, httpReq *http.Request, bw *bufio.Writer, localAddr string) bool {
+	httpReq.Header.Del("X-Wormhole-Stream-Keepalive")
 	httpReq.URL.Scheme = protocolHTTP
 	httpReq.URL.Host = localAddr
-	httpReq.Body = io.NopCloser(bytes.NewReader(reqBody))
-	httpReq.ContentLength = int64(len(reqBody))
 	httpReq.RequestURI = "" // Must clear for http.Transport.
+	httpReq = httpReq.WithContext(ctx)
 
-	// Use a transport that connects to the local service.
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout: 5 * time.Second,
-		}).DialContext,
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- local service may use self-signed certs
-		MaxIdleConnsPerHost:   10,
-		ResponseHeaderTimeout: 60 * time.Second,
+	if c.inspector.IsEnabled() {
+		return c.roundTripWithInspect(httpReq, bw, localAddr)
 	}
-	defer transport.CloseIdleConnections()
+	return c.roundTripDirect(httpReq, bw, localAddr)
+}
 
-	// 4. Execute the request.
-	resp, roundTripErr := transport.RoundTrip(httpReq)
-	duration := time.Since(start)
+// isStreamReusable reports whether the tunnel stream is cleanly framed and
+// safe to keep alive for a subsequent HTTP/1.1 request.
+func isStreamReusable(req *http.Request, resp *http.Response) bool {
+	return !req.Close && !resp.Close &&
+		resp.StatusCode != http.StatusSwitchingProtocols &&
+		(resp.ContentLength >= 0 || len(resp.TransferEncoding) > 0 ||
+			resp.StatusCode == http.StatusNoContent ||
+			resp.StatusCode == http.StatusNotModified ||
+			req.Method == http.MethodHead)
+}
 
-	if roundTripErr != nil {
-		// Local service error — send 502 back through the stream.
-		log.Error().Err(roundTripErr).Str("addr", localAddr).Msg("Local service request failed")
+// writeErrorResponse writes a 504 (timeout) or 502 (upstream error) HTTP/1.1
+// response to bw and flushes it.
+func writeErrorResponse(bw *bufio.Writer, roundTripErr error) {
+	status := http.StatusBadGateway
+	statusText := "502 Bad Gateway"
+	errBody := "Local service unavailable"
+	if errors.Is(roundTripErr, context.DeadlineExceeded) || os.IsTimeout(roundTripErr) {
+		status = http.StatusGatewayTimeout
+		statusText = "504 Gateway Timeout"
+		errBody = "Local service timed out"
+	}
 
-		errBody := "Local service unavailable"
-		errResp := &http.Response{
-			StatusCode:    http.StatusBadGateway,
-			Status:        "502 Bad Gateway",
-			Proto:         "HTTP/1.1",
-			ProtoMajor:    1,
-			ProtoMinor:    1,
-			Header:        make(http.Header),
-			Body:          io.NopCloser(bytes.NewBufferString(errBody)),
-			ContentLength: int64(len(errBody)),
+	errResp := &http.Response{
+		StatusCode:    status,
+		Status:        statusText,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        make(http.Header),
+		Body:          io.NopCloser(strings.NewReader(errBody)),
+		ContentLength: int64(len(errBody)),
+		Close:         true,
+	}
+	errResp.Header.Set("Content-Type", "text/plain")
+	_ = errResp.Write(bw)
+	_ = bw.Flush()
+}
+
+// roundTripDirect executes httpReq and streams the response directly to bw
+// without inspector capture overhead.
+func (c *Client) roundTripDirect(httpReq *http.Request, bw *bufio.Writer, localAddr string) bool {
+	var reqCounter *cappedTeeReadCloser
+	if httpReq.Body != nil {
+		reqCounter = &cappedTeeReadCloser{rc: httpReq.Body, maxSize: 0}
+		httpReq.Body = reqCounter
+	}
+
+	resp, roundTripErr := c.httpTransport.RoundTrip(httpReq)
+	if reqCounter != nil {
+		if _, total := reqCounter.captured(); total > 0 {
+			c.addBytesIn(uint64(total)) // #nosec G115
 		}
-		errResp.Header.Set("Content-Type", "text/plain")
-		_ = errResp.Write(stream)
-
-		// Capture the failed request.
-		c.inspector.Capture(httpReq, reqBody, nil, nil, duration, roundTripErr)
-		return
+	}
+	if roundTripErr != nil {
+		log.Error().Err(roundTripErr).Str("addr", localAddr).Msg("Local service request failed")
+		writeErrorResponse(bw, roundTripErr)
+		return false
 	}
 	defer resp.Body.Close()
 
-	// 5. Read response body for inspection, same MaxBodySize+1 cap as the
-	// request body above — it also becomes the body written back
-	// to the stream in step 6, so this bounds memory for large downloads
-	// too, not just uploads.
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-
-	// Track bytes out.
-	c.addBytesOut(uint64(len(respBody)))
-
-	// 6. Write response back to stream.
-	// Reconstruct the response with the body we've read.
-	resp.Body = io.NopCloser(bytes.NewReader(respBody))
-	resp.ContentLength = int64(len(respBody))
-	if writeErr := resp.Write(stream); writeErr != nil {
-		log.Error().Err(writeErr).Msg("Failed to write response to stream")
+	resp.Header.Del("X-Wormhole-Stream-Keepalive")
+	reusable := c.relay.supportsHTTPReuse() && isStreamReusable(httpReq, resp)
+	if reusable {
+		resp.Header.Set("X-Wormhole-Stream-Keepalive", "1")
 	}
 
-	// 7. Capture in inspector.
-	c.inspector.Capture(httpReq, reqBody, resp, respBody, duration, nil)
+	var respCounter *cappedTeeReadCloser
+	hasBody := !responseHasNoBody(httpReq.Method, resp.StatusCode)
+	if hasBody && resp.Body != nil {
+		respCounter = &cappedTeeReadCloser{rc: resp.Body, maxSize: 0}
+		resp.Body = respCounter
+	}
+
+	var dst io.Writer = bw
+	if resp.ContentLength == -1 && hasBody {
+		dst = &flushingWriter{bw: bw}
+	}
+
+	if writeErr := resp.Write(dst); writeErr != nil {
+		log.Debug().Err(writeErr).Msg("Failed to write response to stream")
+		reusable = false
+	}
+	if flushErr := bw.Flush(); flushErr != nil {
+		log.Debug().Err(flushErr).Msg("Failed to flush response to stream")
+		reusable = false
+	}
+
+	if respCounter != nil {
+		if _, total := respCounter.captured(); total > 0 {
+			c.addBytesOut(uint64(total)) // #nosec G115
+		}
+	}
+
+	return reusable
+}
+
+// roundTripWithInspect executes httpReq and streams 100% of request and
+// response bytes untouched through pooled transport and bw while capturing up
+// to MaxBodySize bytes in the inspector.
+func (c *Client) roundTripWithInspect(httpReq *http.Request, bw *bufio.Writer, localAddr string) bool {
+	start := time.Now()
+	maxBody := c.inspector.MaxBodySize()
+
+	var reqCapture *cappedTeeReadCloser
+	if httpReq.Body != nil {
+		reqCapture = &cappedTeeReadCloser{rc: httpReq.Body, maxSize: maxBody}
+		httpReq.Body = reqCapture
+	}
+
+	resp, roundTripErr := c.httpTransport.RoundTrip(httpReq)
+	var reqBody []byte
+	var reqTotal int64
+	if reqCapture != nil {
+		reqBody, reqTotal = reqCapture.captured()
+		if reqTotal > 0 {
+			c.addBytesIn(uint64(reqTotal)) // #nosec G115
+		}
+	}
+	if roundTripErr != nil {
+		log.Error().Err(roundTripErr).Str("addr", localAddr).Msg("Local service request failed")
+		writeErrorResponse(bw, roundTripErr)
+		c.inspector.Capture(httpReq, reqBody, nil, nil, time.Since(start), roundTripErr)
+		return false
+	}
+	defer resp.Body.Close()
+
+	resp.Header.Del("X-Wormhole-Stream-Keepalive")
+	reusable := c.relay.supportsHTTPReuse() && isStreamReusable(httpReq, resp)
+	hasBody := !responseHasNoBody(httpReq.Method, resp.StatusCode)
+	isChunked := hasBody && resp.ContentLength < 0
+
+	// Set keep-alive marker before writing response so the server knows this
+	// tunnel stream can be pooled and reused.
+	if reusable {
+		resp.Header.Set("X-Wormhole-Stream-Keepalive", "1")
+	}
+
+	var respCapture *cappedTeeReadCloser
+	if hasBody && resp.Body != nil {
+		respCapture = &cappedTeeReadCloser{rc: resp.Body, maxSize: maxBody}
+		resp.Body = respCapture
+	}
+
+	var dst io.Writer = bw
+	if isChunked {
+		dst = &flushingWriter{bw: bw}
+	}
+
+	if writeErr := resp.Write(dst); writeErr != nil {
+		log.Debug().Err(writeErr).Msg("Failed to write response to stream")
+		reusable = false
+	}
+	if flushErr := bw.Flush(); flushErr != nil {
+		log.Debug().Err(flushErr).Msg("Failed to flush response to stream")
+		reusable = false
+	}
+
+	var respBody []byte
+	var respTotal int64
+	if respCapture != nil {
+		respBody, respTotal = respCapture.captured()
+		if respTotal > 0 {
+			c.addBytesOut(uint64(respTotal)) // #nosec G115
+		}
+	}
+
+	// The negotiated marker belongs to the tunnel wire only.
+	resp.Header.Del("X-Wormhole-Stream-Keepalive")
+	c.inspector.Capture(httpReq, reqBody, resp, respBody, time.Since(start), nil)
+	return reusable
+}
+
+func responseHasNoBody(method string, statusCode int) bool {
+	return method == http.MethodHead ||
+		(statusCode >= 100 && statusCode < 200) ||
+		statusCode == http.StatusNoContent ||
+		statusCode == http.StatusNotModified
 }
 
 // addBytesIn, addBytesOut, addRequest, addReconnect, and setConnectionTime
@@ -485,24 +822,34 @@ func (c *Client) Close() error {
 
 	// Stop control server.
 	c.mu.Lock()
-	if c.ctrlServer != nil {
+	ctrlSrv := c.ctrlServer
+	c.mu.Unlock()
+	if ctrlSrv != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = c.ctrlServer.Shutdown(shutdownCtx)
+		_ = ctrlSrv.Shutdown(shutdownCtx)
 		shutdownCancel()
 	}
-	c.mu.Unlock()
 
 	close(c.closeCh)
 
 	c.relay.Close()
 	c.p2p.Close()
 
+	// Stop inspector HTTP server first, then wait for all stream goroutines
+	// to finish before closing the inspector and shared HTTP transport so no
+	// in-flight stream can touch a closed inspector.
 	c.mu.Lock()
-	if c.inspectorServer != nil {
+	inspSrv := c.inspectorServer
+	c.mu.Unlock()
+	if inspSrv != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = c.inspectorServer.Shutdown(shutdownCtx)
+		_ = inspSrv.Shutdown(shutdownCtx)
 		shutdownCancel()
 	}
+
+	c.closeWg.Wait()
+
+	c.mu.Lock()
 	if c.inspectorHandler != nil {
 		c.inspectorHandler.Close()
 	}
@@ -511,11 +858,14 @@ func (c *Client) Close() error {
 	}
 	c.mu.Unlock()
 
-	c.closeWg.Wait()
+	if c.httpTransport != nil {
+		c.httpTransport.CloseIdleConnections()
+	}
 	return nil
 }
 
-// StartInspector starts the inspector UI server.
+// StartInspector starts the inspector UI server synchronously binding the
+// listening socket so bind errors are returned immediately.
 func (c *Client) StartInspector(port int) error {
 	if port == 0 {
 		return nil
@@ -528,12 +878,21 @@ func (c *Client) StartInspector(port int) error {
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	log.Info().Str("addr", addr).Msg("Starting inspector UI")
 
-	// Create inspector handler.
-	c.inspectorHandler = inspector.NewHandler(c.inspector)
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(context.Background(), protocolTCP, addr)
+	if err != nil {
+		return fmt.Errorf("start inspector on %s: %w", addr, err)
+	}
+
+	c.inspector.SetEnabled(true)
+
+	// Create inspector handler and wire request replay against local service.
+	inspHandler := inspector.NewHandler(c.inspector)
+	inspHandler.SetReplayer(c.replayInspectorRecord)
 
 	// Create web server with API and static file serving.
 	handler := web.NewServer(web.ServerConfig{
-		APIHandler:      c.inspectorHandler,
+		APIHandler:      inspHandler,
 		FallbackToIndex: true,
 	})
 
@@ -544,15 +903,97 @@ func (c *Client) StartInspector(port int) error {
 		WriteTimeout: 0, // Disable for WebSocket long-lived connections.
 		IdleTimeout:  60 * time.Second,
 	}
+
+	c.mu.Lock()
+	c.inspectorHandler = inspHandler
 	c.inspectorServer = server
+	c.mu.Unlock()
+
 	go func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Error().Err(err).Msg("Inspector server error")
+		if serveErr := server.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
+			log.Error().Err(serveErr).Msg("Inspector server error")
 		}
 	}()
 
-	fmt.Printf("  Inspector: http://localhost:%d\n", port)
+	fmt.Printf("  Inspector: http://%s\n", addr)
 	return nil
+}
+
+// replayInspectorRecord re-sends a captured HTTP request against the client's
+// local service via the shared pooled *http.Transport.
+func (c *Client) replayInspectorRecord(ctx context.Context, rec *inspector.Record) (int, error) {
+	if rec == nil {
+		return 0, fmt.Errorf("nil record")
+	}
+
+	localHost, localPort := c.resolveLocalAddrForHost(rec.Host)
+	localAddr := net.JoinHostPort(localHost, fmt.Sprintf("%d", localPort))
+
+	pathAndQuery := rec.Path
+	if parsed, err := url.Parse(rec.URL); err == nil {
+		if pq := parsed.RequestURI(); pq != "" {
+			pathAndQuery = pq
+		}
+	}
+	if pathAndQuery == "" {
+		pathAndQuery = "/"
+	}
+	targetURL := "http://" + localAddr + pathAndQuery
+
+	req, err := http.NewRequestWithContext(ctx, rec.Method, targetURL, strings.NewReader(rec.Body))
+	if err != nil {
+		return 0, fmt.Errorf("build replay request: %w", err)
+	}
+	for k, v := range rec.Headers {
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Transfer-Encoding") {
+			continue
+		}
+		if v == "[redacted]" {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	if rec.Host != "" {
+		req.Host = rec.Host
+	}
+
+	resp, err := c.httpTransport.RoundTrip(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+// resolveLocalAddrForHost resolves a local backend address using the request's
+// Host header (matching active tunnel hostnames/subdomains in multi-tunnel
+// mode), falling back to the primary local service address.
+func (c *Client) resolveLocalAddrForHost(host string) (string, int) {
+	if host != "" {
+		cleanHost := strings.ToLower(host)
+		if h, _, err := net.SplitHostPort(cleanHost); err == nil {
+			cleanHost = h
+		}
+		for _, at := range c.relay.ListActiveTunnels() {
+			if at.Def.Hostname != "" && strings.EqualFold(at.Def.Hostname, cleanHost) {
+				lh := at.Def.LocalHost
+				if lh == "" {
+					lh = defaultLocalHost
+				}
+				return lh, at.Def.LocalPort
+			}
+			if at.Def.Subdomain != "" && strings.HasPrefix(cleanHost, strings.ToLower(at.Def.Subdomain)+".") {
+				lh := at.Def.LocalHost
+				if lh == "" {
+					lh = defaultLocalHost
+				}
+				return lh, at.Def.LocalPort
+			}
+		}
+	}
+	return c.relay.ResolveLocalAddr("")
 }
 
 // GetInspector returns the inspector instance.

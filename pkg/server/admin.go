@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/csv"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lucientong/wormhole/pkg/auth"
+	"github.com/lucientong/wormhole/pkg/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
 )
@@ -161,8 +161,9 @@ type TunnelJSON struct {
 // handleHealth returns the server health status.
 func (a *AdminAPI) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	resp := HealthResponse{
-		Status: "healthy",
-		Uptime: time.Since(a.server.stats.StartTime).Round(time.Second).String(),
+		Status:  "healthy",
+		Version: version.Short(),
+		Uptime:  time.Since(a.server.stats.StartTime).Round(time.Second).String(),
 	}
 
 	// Surface cluster state-store connectivity instead of leaving
@@ -589,7 +590,7 @@ func (a *AdminAPI) handleGenerateToken(w http.ResponseWriter, r *http.Request) {
 		expires = claims.ExpiresAt.Format(time.RFC3339)
 	}
 
-	log.Info().Str("team", req.Team).Str("role", req.Role).Msg("Token generated via admin API")
+	log.Info().Str("team", req.Team).Str("role", string(role)).Msg("Token generated via admin API")
 
 	if a.server.auditLogger != nil {
 		a.server.auditLogger.LogTokenGenerated(req.Team, role)
@@ -598,7 +599,7 @@ func (a *AdminAPI) handleGenerateToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, GenerateTokenResponse{
 		Token:   token,
 		Team:    req.Team,
-		Role:    req.Role,
+		Role:    string(role),
 		Expires: expires,
 	})
 }
@@ -635,15 +636,14 @@ func (a *AdminAPI) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	var tokenID string
 
 	if req.Token != "" {
+		// Extract token ID before revoking (validating after revocation fails).
+		if claims, _ := a.server.authenticator.ValidateToken(req.Token); claims != nil { //nolint:contextcheck
+			tokenID = claims.TokenID
+		}
 		// Revoke by token string.
 		if err := a.server.authenticator.RevokeTokenByString(req.Token); err != nil { //nolint:contextcheck
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 			return
-		}
-		// Extract token ID for logging.
-		claims, _ := a.server.authenticator.ValidateToken(req.Token) //nolint:contextcheck
-		if claims != nil {
-			tokenID = claims.TokenID
 		}
 	} else {
 		// Revoke by token ID.
@@ -880,10 +880,13 @@ func parseAuditQuery(r *http.Request, maxLimit, defaultLimit int) (auth.AuditQue
 	return q, nil
 }
 
-// writeAuditCSV writes audit events as a CSV attachment.
+// writeAuditCSV streams audit events directly to w as a CSV attachment.
 func writeAuditCSV(w http.ResponseWriter, events []auth.AuditEvent) {
-	var buf bytes.Buffer
-	cw := csv.NewWriter(&buf)
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="audit.csv"`)
+	w.WriteHeader(http.StatusOK)
+
+	cw := csv.NewWriter(w)
 
 	// Header row.
 	_ = cw.Write([]string{
@@ -906,11 +909,6 @@ func writeAuditCSV(w http.ResponseWriter, events []auth.AuditEvent) {
 		})
 	}
 	cw.Flush()
-
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="audit.csv"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -981,12 +979,20 @@ func (a *AdminAPI) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate new token to get claims.
-	claims, _ := a.server.authenticator.ValidateToken(newToken) //nolint:contextcheck
+	claims, validateErr := a.server.authenticator.ValidateToken(newToken) //nolint:contextcheck
+	if validateErr != nil || claims == nil {
+		log.Error().Err(validateErr).Msg("Newly refreshed token failed validation")
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to validate refreshed token"})
+		return
+	}
+	a.writeRefreshResult(w, req, claims, newToken, mode, revokeWarning)
+}
+
+func (a *AdminAPI) writeRefreshResult(w http.ResponseWriter, req RefreshTokenRequest, claims *auth.Claims, newToken, mode, revokeWarning string) {
 	expires := ""
-	if claims != nil && !claims.ExpiresAt.IsZero() {
+	if !claims.ExpiresAt.IsZero() {
 		expires = claims.ExpiresAt.Format(time.RFC3339)
 	}
-
 	logEvent := log.Info().
 		Str("team", claims.TeamName).
 		Bool("revoke_old", req.RevokeOld)

@@ -926,7 +926,9 @@ func TestClient_HandleStream_StreamRequest(t *testing.T) {
 	serverStream, err := serverMux.OpenStream()
 	require.NoError(t, err)
 
-	req := proto.NewStreamRequest("", "req-1", "1.2.3.4:1234", proto.ProtocolHTTP)
+	// Use ProtocolTCP so handleStream hits the raw TCP dial-failure path
+	// immediately without waiting for HTTP request bytes.
+	req := proto.NewStreamRequest("", "req-1", "1.2.3.4:1234", proto.ProtocolTCP)
 	err = proto.WriteControlMessage(serverStream, req)
 	require.NoError(t, err)
 
@@ -1076,14 +1078,11 @@ func TestClient_ForwardHTTPWithInspect_Success(t *testing.T) {
 	assert.Equal(t, http.StatusOK, records[0].Status)
 }
 
-// TestClient_ForwardHTTPWithInspect_LargeBodyTruncated verifies that the
-// request body forwardHTTPWithInspect reads is capped at
-// Inspector.MaxBodySize()+1, so a request larger than that limit is
-// truncated on the wire to the local service (and in the captured
-// inspector record) instead of being buffered/forwarded unbounded. This
-// intentionally trades "large bodies fully forwarded" for "bounded memory
-// while the inspector is enabled" — the same trade-off Inspector.Wrap
-// already makes.
+// TestClient_ForwardHTTPWithInspect_LargeBodyNotTruncated verifies the
+// streaming tee capture fix: a request larger than Inspector.MaxBodySize()
+// is forwarded 100% intact to the local service while the inspector record
+// only stores up to MaxBodySize bytes and true wire bytes are tracked in
+// client stats.
 func TestClient_ForwardHTTPWithInspect_LargeBodyTruncated(t *testing.T) {
 	var receivedBodyLen int
 	localServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1134,8 +1133,12 @@ func TestClient_ForwardHTTPWithInspect_LargeBodyTruncated(t *testing.T) {
 	_ = serverStream.Close()
 	<-done
 
-	assert.LessOrEqual(t, receivedBodyLen, 17, "local service should only receive the MaxBodySize+1-capped body, not the full 10KB upload")
-	assert.Less(t, receivedBodyLen, len(largeBody), "capped body must be strictly smaller than the original oversized upload")
+	assert.Equal(t, len(largeBody), receivedBodyLen, "local service must receive 100%% of the upload untouched")
+	assert.Equal(t, uint64(len(largeBody)), c.GetStats().BytesIn, "client stats must track true wire bytes")
+
+	records := c.inspector.Records(10, 0)
+	require.NotEmpty(t, records)
+	assert.Len(t, records[0].Body, 16, "inspector captured body must remain capped at MaxBodySize")
 }
 
 // TestClient_ForwardHTTPWithInspect_LocalDown verifies that when the local
@@ -1691,13 +1694,15 @@ func TestClient_ForwardToLocal_HTTPWithInspector(t *testing.T) {
 }
 
 // TestClient_ForwardToLocal_InspectorDisabled verifies that when the
-// inspector is disabled, forwardToLocal uses raw TCP even for HTTP protocol.
+// inspector is disabled, forwardToLocal still uses the shared HTTP keep-alive
+// path (forwardHTTPStream) for ProtocolHTTP, returning 502 Bad Gateway when
+// the local service is unavailable.
 func TestClient_ForwardToLocal_InspectorDisabled(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.LocalPort = 19996
 	cfg.LocalHost = "127.0.0.1"
 	c := NewClient(cfg)
-	c.inspector.SetEnabled(false)
+	assert.False(t, c.inspector.IsEnabled(), "inspector capture should default to disabled when InspectorPort == 0")
 
 	clientMux, serverMux := newClientMuxPair(t)
 
@@ -1718,21 +1723,21 @@ func TestClient_ForwardToLocal_InspectorDisabled(t *testing.T) {
 		c.forwardToLocal(context.Background(), clientStream, sreq)
 	}()
 
-	// Should use raw TCP path (dialAndProxy). Since nothing is listening,
-	// the dial fails immediately and dialAndProxy returns without writing
-	// anything to the stream: no consumer on the other end decodes a
-	// StreamResponse from this path, so writing one would just leak
-	// protobuf bytes onto a wire the peer treats as raw HTTP/TCP data.
+	_, err = serverStream.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"))
+	require.NoError(t, err)
+
+	br := bufio.NewReader(serverStream)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("forwardToLocal did not return after local dial failure")
+		t.Fatal("forwardToLocal did not return after 502 error response")
 	}
-
-	buf := make([]byte, 4096)
-	_ = serverStream.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	n, _ := serverStream.Read(buf)
-	assert.Zero(t, n, "expected no data written to the stream on local dial failure")
 
 	_ = serverStream.Close()
 }
@@ -3250,5 +3255,78 @@ func TestClient_Close_GracefulShutdown(t *testing.T) {
 		assert.Equal(t, "tunnel-graceful", tunnelID)
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not receive CloseRequest during graceful shutdown")
+	}
+}
+
+func TestClient_ForwardHTTPStream_KeepAliveReuse(t *testing.T) {
+	localServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("path=" + r.URL.Path))
+	}))
+	defer localServer.Close()
+
+	host, portStr, _ := net.SplitHostPort(localServer.Listener.Addr().String())
+	port := 0
+	fmt.Sscanf(portStr, "%d", &port)
+
+	cfg := DefaultConfig()
+	cfg.LocalHost = host
+	cfg.LocalPort = port
+	c := NewClient(cfg)
+
+	clientMux, serverMux := newClientMuxPair(t)
+	serverStream, err := serverMux.OpenStream()
+	require.NoError(t, err)
+	clientStream, err := clientMux.AcceptStream()
+	require.NoError(t, err)
+
+	require.False(t, c.relay.supportsHTTPReuse())
+	c.relay.serverCapabilities = []string{"multi-tunnel"}
+	require.False(t, c.relay.supportsHTTPReuse())
+	c.relay.serverCapabilities = []string{proto.HTTPStreamReuse}
+	sreq := &proto.StreamRequest{RequestID: "ka-test", Protocol: proto.ProtocolHTTP}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer clientStream.Close()
+		c.forwardHTTPStream(context.Background(), clientStream, sreq)
+	}()
+
+	br := bufio.NewReader(serverStream)
+	for _, path := range []string{"/one", "/two"} {
+		raw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", path)
+		_, err = serverStream.Write([]byte(raw))
+		require.NoError(t, err)
+
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "1", resp.Header.Get("X-Wormhole-Stream-Keepalive"))
+		assert.Equal(t, "path="+path, string(body))
+	}
+
+	_ = serverStream.Close()
+	<-done
+	assert.Equal(t, uint64(1), c.GetStats().Requests, "first request is counted by handleStream; second keep-alive request is counted by forwardHTTPStream")
+}
+
+func TestIsUpgradeRequest(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost/ws", nil)
+	req.Header.Set("Connection", "keep-alive, Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	assert.True(t, isUpgradeRequest(req))
+
+	req2, _ := http.NewRequest(http.MethodGet, "http://localhost/", nil)
+	req2.Header.Set("Connection", "keep-alive")
+	assert.False(t, isUpgradeRequest(req2))
+}
+
+func TestClient_ParseEndpoint_StrictPortValidation(t *testing.T) {
+	for _, bad := range []string{"1.2.3.4:0", "1.2.3.4:-1", "1.2.3.4:65536", "1.2.3.4:99999", "1.2.3.4:80abc"} {
+		_, err := parseP2PEndpoint(bad)
+		assert.Error(t, err, "expected error for %q", bad)
 	}
 }

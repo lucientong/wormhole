@@ -159,3 +159,18 @@ func TestStorage_EmptyList(t *testing.T) {
 	records = s.List(10, 5)
 	assert.Empty(t, records)
 }
+
+func TestStorage_NegativeLimitOffset(t *testing.T) {
+	s := NewStorage(5)
+	for i := 0; i < 3; i++ {
+		s.Add(&Record{ID: fmt.Sprintf("r%d", i), Method: "GET", Status: 200})
+	}
+
+	records := s.List(-10, -5)
+	require.Len(t, records, 3)
+	assert.Equal(t, "r2", records[0].ID)
+
+	summaries := s.ListSummaries(-1, -2)
+	require.Len(t, summaries, 3)
+	assert.Equal(t, "r2", summaries[0].ID)
+}

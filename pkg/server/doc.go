@@ -45,12 +45,12 @@
 // With `--cluster-backend redis`, multiple [Server] instances share route
 // state through a Redis-backed [StateStore] implementation instead of the
 // default in-memory one. Each node re-registers (TTL-refreshes) its own
-// routes on a heartbeat interval and proxies requests for routes owned by
-// other nodes via `pkg/server/cluster.go`'s reverse-proxy path, so any node
-// can accept traffic for any subdomain regardless of which node the owning
-// client is actually connected to. TCP tunnels are the one exception —
-// they stay node-local (see the architecture doc's HA section) since
-// proxying raw TCP cross-node isn't implemented.
+// routes on a heartbeat interval (tunnel_registry.go) and proxies requests
+// for routes owned by other nodes via proxy_service.go's reverse-proxy path,
+// so any node can accept traffic for any subdomain regardless of which node
+// the owning client is actually connected to. TCP tunnels are the one
+// exception — they stay node-local (see the architecture doc's HA section)
+// since proxying raw TCP cross-node isn't implemented.
 //
 // # Admin & Observability
 //
