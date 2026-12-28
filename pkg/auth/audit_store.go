@@ -9,9 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-
-	// SQLite driver (already required by store_sqlite.go).
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // AuditQuery carries all filtering parameters for audit log retrieval.
@@ -195,7 +192,7 @@ func NewSQLiteAuditStore(cfg SQLiteAuditStoreConfig) (*SQLiteAuditStore, error) 
 		}
 	}
 
-	db, err := sql.Open("sqlite3", cfg.Path+"?_journal_mode=WAL&_busy_timeout=5000")
+	db, err := openSQLite(cfg.Path)
 	if err != nil {
 		return nil, fmt.Errorf("open audit db: %w", err)
 	}
@@ -262,6 +259,31 @@ func (s *SQLiteAuditStore) Store(event AuditEvent) error {
 	return err
 }
 
+// Drivers may return a DATETIME as a time or as the original RFC3339 text.
+// Keep the on-disk UTC format and indexed comparisons compatible with old readers.
+type auditTimestamp struct{ time.Time }
+
+func (ts *auditTimestamp) Scan(src any) error {
+	var text string
+	switch v := src.(type) {
+	case time.Time:
+		ts.Time = v.UTC()
+		return nil
+	case string:
+		text = v
+	case []byte:
+		text = string(v)
+	default:
+		return fmt.Errorf("unsupported audit timestamp type %T", src)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return fmt.Errorf("parse audit timestamp: %w", err)
+	}
+	ts.Time = parsed.UTC()
+	return nil
+}
+
 // staticQuery is the fully-parameterised audit query. Optional filters use
 // the (? = ” OR col = ?) idiom: when the placeholder value is an empty
 // string the condition is a tautology and the filter is skipped, so no
@@ -312,11 +334,11 @@ func (s *SQLiteAuditStore) Query(q AuditQuery) ([]AuditEvent, error) {
 	for rows.Next() {
 		var (
 			ev          AuditEvent
-			tsStr       string
+			timestamp   auditTimestamp
 			detailsJSON sql.NullString
 		)
 		if err := rows.Scan(
-			&tsStr,
+			&timestamp,
 			&ev.Type,
 			&ev.IP,
 			&ev.TeamName,
@@ -330,9 +352,11 @@ func (s *SQLiteAuditStore) Query(q AuditQuery) ([]AuditEvent, error) {
 		); err != nil {
 			return nil, fmt.Errorf("scan audit row: %w", err)
 		}
-		ev.Timestamp, _ = time.Parse(time.RFC3339Nano, tsStr)
+		ev.Timestamp = timestamp.Time
 		if detailsJSON.Valid && detailsJSON.String != "" {
-			_ = json.Unmarshal([]byte(detailsJSON.String), &ev.Details)
+			if err := json.Unmarshal([]byte(detailsJSON.String), &ev.Details); err != nil {
+				return nil, fmt.Errorf("decode audit details: %w", err)
+			}
 		}
 		events = append(events, ev)
 	}
