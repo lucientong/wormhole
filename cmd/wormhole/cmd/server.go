@@ -357,18 +357,6 @@ func runServer(cmd *cobra.Command, _ []string) {
 		log.Fatal().Err(err).Msg("Invalid server configuration")
 	}
 
-	// The listener wrappers can fall back to plaintext. Check the shared
-	// certificate source before opening any sockets when TLS was requested.
-	manager := server.NewTLSManager(config)
-	if config.TLSEnabled {
-		_, err = manager.TLSConfig()
-	} else if config.TunnelTLSEnabled {
-		_, err = manager.TunnelTLSConfig()
-	}
-	if err != nil {
-		log.Fatal().Err(err).Msg("Invalid server TLS configuration")
-	}
-
 	// Warn if admin API is exposed on non-loopback without a token. Derived
 	// from the resolved config.AdminAddr (not the --admin-host flag global)
 	// so this also works correctly when config came from a YAML file.
@@ -397,6 +385,9 @@ func runServer(cmd *cobra.Command, _ []string) {
 
 	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		cancel()
+		if errors.Is(err, server.ErrTLSConfig) {
+			log.Fatal().Err(err).Msg("Invalid server TLS configuration")
+		}
 		log.Fatal().Err(err).Msg("Server failed")
 	}
 	cancel()

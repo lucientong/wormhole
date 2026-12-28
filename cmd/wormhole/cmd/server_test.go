@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -336,4 +338,28 @@ func TestServerConfigFileIsolatedFromTLSFlagsAndEnv(t *testing.T) {
 	assert.False(t, cfg.TLSEnabled)
 	assert.False(t, cfg.TunnelTLSEnabled)
 	assert.Equal(t, "file@example.test", cfg.AutoTLSEmail)
+}
+
+// Exercise the fatal CLI path in a child with no credentials or user config.
+func TestServerTLSStartupExit(t *testing.T) {
+	if mode := os.Getenv("WORMHOLE_TEST_TLS_EXIT"); mode != "" {
+		rootCmd.SetArgs([]string{
+			"server", "--host", "127.0.0.1", "--port", "0", "--http-port", "0", "--admin-port", "0",
+			"--domain", "localhost", "--tunnel-tls=false", "--" + mode + "=true",
+		})
+		require.NoError(t, Execute())
+		return
+	}
+	for _, mode := range []string{"tls", "tunnel-tls"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServerTLSStartupExit$")
+		child.Env = []string{"HOME=" + t.TempDir(), "WORMHOLE_TEST_TLS_EXIT=" + mode}
+		output, err := child.CombinedOutput()
+		cancel()
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit)
+		require.Equal(t, 1, exit.ExitCode(), string(output))
+		require.Contains(t, string(output), "Invalid server TLS configuration")
+		require.NotContains(t, string(output), "Server started successfully")
+	}
 }
