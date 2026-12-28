@@ -6,9 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	// SQLite driver.
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // SQLiteStore implements Store using SQLite for persistence.
@@ -49,7 +46,7 @@ func NewSQLiteStore(config SQLiteStoreConfig) (*SQLiteStore, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite3", config.Path+"?_journal_mode=WAL&_busy_timeout=5000")
+	db, err := openSQLite(config.Path)
 	if err != nil {
 		return nil, err
 	}

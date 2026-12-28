@@ -9,9 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-
-	// SQLite driver (already required by store_sqlite.go).
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // AuditQuery carries all filtering parameters for audit log retrieval.
@@ -195,7 +192,7 @@ func NewSQLiteAuditStore(cfg SQLiteAuditStoreConfig) (*SQLiteAuditStore, error) 
 		}
 	}
 
-	db, err := sql.Open("sqlite3", cfg.Path+"?_journal_mode=WAL&_busy_timeout=5000")
+	db, err := openSQLite(cfg.Path)
 	if err != nil {
 		return nil, fmt.Errorf("open audit db: %w", err)
 	}
