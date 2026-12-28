@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/acme/autocert"
 )
+
+// ErrTLSConfig identifies a startup failure while preparing the configured certificate source.
+var ErrTLSConfig = errors.New("invalid server TLS configuration")
 
 // TLSManager manages TLS configuration and automatic certificate provisioning.
 type TLSManager struct {
@@ -36,12 +40,15 @@ func (m *TLSManager) TLSConfig() (*tls.Config, error) {
 		return nil, nil //nolint:nilnil // nil means no TLS
 	}
 
-	// Auto TLS with Let's Encrypt.
+	return m.enabledTLSConfig()
+}
+
+// Both listeners use the same certificate source. Resolve it once per server
+// startup so changes on disk cannot split the listeners across two key pairs.
+func (m *TLSManager) enabledTLSConfig() (*tls.Config, error) {
 	if m.config.AutoTLS {
 		return m.autoTLSConfig()
 	}
-
-	// Manual TLS with cert/key files.
 	return m.manualTLSConfig()
 }
 
@@ -51,7 +58,8 @@ func (m *TLSManager) TLSConfig() (*tls.Config, error) {
 // and tunnel control listeners have TLS enabled) so they share one certificate
 // cache instead of racing to provision it independently.
 func (m *TLSManager) autoTLSConfig() (*tls.Config, error) {
-	if m.config.Domain == "" || m.config.Domain == defaultDomain {
+	domainLower := strings.ToLower(strings.TrimSuffix(m.config.Domain, "."))
+	if !strings.Contains(domainLower, ".") || net.ParseIP(domainLower) != nil || !isValidHostname(domainLower, defaultDomain) {
 		return nil, fmt.Errorf("auto-TLS requires a valid domain (got %q)", m.config.Domain)
 	}
 
@@ -62,7 +70,6 @@ func (m *TLSManager) autoTLSConfig() (*tls.Config, error) {
 			return nil, fmt.Errorf("create cert cache dir: %w", err)
 		}
 
-		domainLower := strings.ToLower(strings.TrimSuffix(m.config.Domain, "."))
 		subdomainSuffix := "." + domainLower
 		hostPolicy := func(_ context.Context, host string) error {
 			h := strings.ToLower(strings.TrimSuffix(host, "."))
@@ -131,19 +138,26 @@ func (m *TLSManager) HTTPChallengeHandler() http.Handler {
 	return m.manager.HTTPHandler(http.HandlerFunc(redirectToHTTPS))
 }
 
-// WrapListener wraps a net.Listener with TLS if configured.
+// WrapListener wraps ln with HTTP TLS. A configuration failure closes ln.
+//
+// Deprecated: Use WrapListenerStrict to receive configuration errors.
 func (m *TLSManager) WrapListener(ln net.Listener) net.Listener {
-	tlsConfig, err := m.TLSConfig()
+	wrapped, err := m.WrapListenerStrict(ln)
 	if err != nil {
-		log.Error().Err(err).Msg("Failed to get TLS config, falling back to plain TCP")
-		return ln
+		_ = ln.Close()
+		log.Error().Err(err).Msg("HTTP TLS configuration failed, listener closed")
 	}
+	return wrapped
+}
 
-	if tlsConfig == nil {
-		return ln
+// WrapListenerStrict wraps ln with HTTP TLS when enabled. On error the
+// caller owns the original listener and must close it without serving.
+func (m *TLSManager) WrapListenerStrict(ln net.Listener) (net.Listener, error) {
+	cfg, err := m.TLSConfig()
+	if err != nil || cfg == nil {
+		return ln, err
 	}
-
-	return tls.NewListener(ln, tlsConfig)
+	return tls.NewListener(ln, cfg), nil
 }
 
 // TunnelTLSConfig returns a *tls.Config for the tunnel control listener,
@@ -162,16 +176,10 @@ func (m *TLSManager) TunnelTLSConfig() (*tls.Config, error) {
 	if !m.config.TunnelTLSEnabled {
 		return nil, nil //nolint:nilnil // nil means no TLS
 	}
-	if m.config.AutoTLS {
-		return m.autoTLSConfig()
-	}
-	return m.manualTLSConfig()
+	return m.enabledTLSConfig()
 }
 
-// WrapTunnelListenerStrict wraps ln with TLS per TunnelTLSConfig(). Unlike
-// WrapListener, it returns the TLS-config error instead of swallowing it,
-// so callers that must not silently fall back to plaintext (e.g. when
-// RequireAuth is set) can fail the listener startup instead.
+// WrapTunnelListenerStrict is the tunnel equivalent of WrapListenerStrict.
 func (m *TLSManager) WrapTunnelListenerStrict(ln net.Listener) (net.Listener, error) {
 	tlsConfig, err := m.TunnelTLSConfig()
 	if err != nil {

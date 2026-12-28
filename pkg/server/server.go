@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -39,9 +40,10 @@ type Server struct {
 	config Config
 
 	// Listeners.
-	tunnelListener net.Listener
-	httpListener   net.Listener
-	adminListener  net.Listener
+	tunnelListener    net.Listener
+	httpListener      net.Listener
+	adminListener     net.Listener
+	challengeListener net.Listener
 
 	// httpServer/adminServer/challengeServer are held so Shutdown can call their
 	// Shutdown(ctx) instead of just closing the underlying listener or
@@ -428,8 +430,58 @@ func applyClusterNodeIDDefault(config *Config) {
 		Msg("Cluster: ClusterNodeID not set, defaulting to hostname")
 }
 
-// Start starts the server.
+// bindListeners prepares every socket before publishing readiness. The caller
+// closes any partially opened listeners on error, before starting Serve loops.
+func (s *Server) bindListeners(ctx context.Context, challengeAddr string) error {
+	var cfg *tls.Config
+	var err error
+	if s.config.TLSEnabled || s.config.TunnelTLSEnabled {
+		cfg, err = s.tlsManager.enabledTLSConfig()
+		if err != nil {
+			if s.config.TunnelTLSEnabled {
+				return fmt.Errorf("%w: tunnel control channel TLS required: %w", ErrTLSConfig, err)
+			}
+			return fmt.Errorf("%w: HTTP TLS required: %w", ErrTLSConfig, err)
+		}
+	}
+
+	lc := net.ListenConfig{}
+	s.tunnelListener, err = lc.Listen(ctx, "tcp", s.config.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen tunnel: %w", err)
+	}
+	if s.config.TunnelTLSEnabled {
+		s.tunnelListener = tls.NewListener(s.tunnelListener, cfg.Clone())
+	}
+	s.httpListener, err = lc.Listen(ctx, "tcp", s.config.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("listen http: %w", err)
+	}
+	if s.config.TLSEnabled {
+		s.httpListener = tls.NewListener(s.httpListener, cfg.Clone())
+	}
+	s.adminListener, err = lc.Listen(ctx, "tcp", s.config.AdminAddr)
+	if err != nil {
+		return fmt.Errorf("listen admin: %w", err)
+	}
+	if cfg != nil && s.config.AutoTLS {
+		s.challengeListener, err = lc.Listen(ctx, "tcp", challengeAddr)
+		if err != nil {
+			return fmt.Errorf("listen ACME HTTP-01: %w", err)
+		}
+	}
+	return ctx.Err()
+}
+
+// Start starts the server. A startup failure shuts the server down.
 func (s *Server) Start(ctx context.Context) error {
+	return s.start(ctx, ":80")
+}
+
+func (s *Server) start(ctx context.Context, challengeAddr string) error {
+	if s.isClosed() {
+		return net.ErrClosed
+	}
 	// Derive the root lifecycle context up front so every
 	// goroutine spawned below (and the handlers they call, several
 	// layers deep) can observe cancellation the instant Shutdown runs,
@@ -444,52 +496,18 @@ func (s *Server) Start(ctx context.Context) error {
 		Bool("tls", s.config.TLSEnabled).
 		Msg("Starting Wormhole server")
 
-	// Start tunnel listener.
-	lc := net.ListenConfig{}
-	tunnelLn, err := lc.Listen(ctx, "tcp", s.config.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("listen tunnel: %w", err)
-	}
-	s.tunnelListener = tunnelLn
-
-	// Wrap tunnel listener with TLS if configured (decoupled from
-	// Config.TLSEnabled — see TunnelTLSConfig's doc comment). When
-	// RequireAuth is set, a TLS config error is fatal rather than a
-	// silent fallback to plaintext: auth tokens travel over this
-	// channel, and continuing unencrypted would violate the guarantee
-	// operators asked for by combining --require-auth with --tunnel-tls
-	// (or the RequireAuth-driven default enabled below in
-	// buildServerConfig).
-	if s.config.TunnelTLSEnabled {
-		wrapped, tlsErr := s.tlsManager.WrapTunnelListenerStrict(tunnelLn)
-		if tlsErr != nil {
-			if s.config.RequireAuth {
-				_ = tunnelLn.Close()
-				return fmt.Errorf("tunnel control channel TLS required (RequireAuth is enabled) but could not be configured: %w", tlsErr)
+	if err := s.bindListeners(ctx, challengeAddr); err != nil {
+		// Serve has not taken ownership of these sockets yet.
+		for _, ln := range []net.Listener{s.httpListener, s.adminListener, s.challengeListener} {
+			if ln != nil {
+				_ = ln.Close()
 			}
-			log.Error().Err(tlsErr).Msg("Failed to enable tunnel TLS, continuing with plaintext control channel")
-		} else {
-			s.tunnelListener = wrapped
 		}
+		if s.beginShutdown() {
+			s.closeAncillaryResources()
+		}
+		return err
 	}
-
-	// Start HTTP listener (with optional TLS).
-	httpLn, err := lc.Listen(ctx, "tcp", s.config.HTTPAddr)
-	if err != nil {
-		_ = tunnelLn.Close()
-		return fmt.Errorf("listen http: %w", err)
-	}
-	// Wrap with TLS if configured.
-	s.httpListener = s.tlsManager.WrapListener(httpLn)
-
-	// Start admin listener.
-	adminLn, err := lc.Listen(ctx, "tcp", s.config.AdminAddr)
-	if err != nil {
-		_ = tunnelLn.Close()
-		_ = httpLn.Close()
-		return fmt.Errorf("listen admin: %w", err)
-	}
-	s.adminListener = adminLn
 
 	// Build the *http.Server instances synchronously, before the
 	// goroutines that call Serve() on them are spawned below, so
@@ -508,15 +526,14 @@ func (s *Server) Start(ctx context.Context) error {
 		WriteTimeout:   10 * time.Second,
 		MaxHeaderBytes: 1 << 20, // 1 MB — mitigate large-header DoS.
 	}
-	close(s.listenersReady)
 
 	// Start ACME HTTP-01 challenge server if AutoTLS is enabled. This is
 	// needed whenever *either* the HTTP or the tunnel listener sources its
 	// certificate from AutoTLS. Store challengeServer on Server so Shutdown
 	// can stop it cleanly before closeWg.Wait().
-	if s.config.AutoTLS && (s.config.TLSEnabled || s.config.TunnelTLSEnabled) {
+	if s.challengeListener != nil {
 		s.challengeServer = &http.Server{
-			Addr:         ":80",
+			Addr:         challengeAddr,
 			Handler:      s.tlsManager.HTTPChallengeHandler(),
 			ReadTimeout:  5 * time.Second,
 			WriteTimeout: 5 * time.Second,
@@ -549,6 +566,7 @@ func (s *Server) Start(ctx context.Context) error {
 	go s.acceptTunnelLoop() //nolint:contextcheck // tunnel accept loop runs as background goroutine
 	go s.serveHTTP()
 	go s.serveAdmin()
+	close(s.listenersReady)
 
 	log.Info().Msg("Server started successfully")
 
@@ -561,10 +579,11 @@ func (s *Server) Start(ctx context.Context) error {
 	return s.Shutdown() //nolint:contextcheck // ctx already canceled; Shutdown uses its own bounded timeout
 }
 
-// Shutdown gracefully shuts down the server.
-func (s *Server) Shutdown() error {
+// beginShutdown cancels the shared lifecycle and stops tunnel accepts.
+// Only the first caller owns the remaining cleanup.
+func (s *Server) beginShutdown() bool {
 	if !atomic.CompareAndSwapUint32(&s.closed, 0, 1) {
-		return nil
+		return false
 	}
 
 	log.Info().Msg("Shutting down server...")
@@ -582,6 +601,15 @@ func (s *Server) Shutdown() error {
 	// http.Server to ask for a graceful drain.
 	if s.tunnelListener != nil {
 		_ = s.tunnelListener.Close()
+	}
+
+	return true
+}
+
+// Shutdown gracefully shuts down the server.
+func (s *Server) Shutdown() error {
+	if !s.beginShutdown() {
+		return nil
 	}
 
 	// Gracefully drain the HTTP and admin API servers: unlike
@@ -684,6 +712,22 @@ func (s *Server) acceptTunnelLoop() {
 	}
 }
 
+// handshakeTunnel completes lazy TLS negotiation before the mux can
+// register a session, even when tunnel authentication is disabled.
+func (s *Server) handshakeTunnel(conn net.Conn) error {
+	secure, ok := conn.(*tls.Conn)
+	if !ok {
+		return nil
+	}
+	timeout := s.config.AuthTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(s.serverCtx(), timeout)
+	defer cancel()
+	return secure.HandshakeContext(ctx)
+}
+
 // handleClient handles a new client connection.
 func (s *Server) handleClient(conn net.Conn) {
 	remoteAddr := conn.RemoteAddr().String()
@@ -706,6 +750,11 @@ func (s *Server) handleClient(conn net.Conn) {
 			Int("max_clients", s.config.MaxClients).
 			Int("current", s.registry.Count()).
 			Msg("Connection rejected: server at capacity")
+		_ = conn.Close()
+		return
+	}
+
+	if err := s.handshakeTunnel(conn); err != nil {
 		_ = conn.Close()
 		return
 	}
@@ -1524,7 +1573,7 @@ func (s *Server) serveAdmin() {
 func (s *Server) serveACMEChallenge() {
 	defer s.closeWg.Done()
 
-	if err := s.challengeServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := s.challengeServer.Serve(s.challengeListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error().Err(err).Msg("ACME challenge server error")
 	}
 }

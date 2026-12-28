@@ -1635,37 +1635,6 @@ func TestServer_Start_TunnelTLSRequiredFailsClosed(t *testing.T) {
 	assert.Contains(t, err.Error(), "tunnel control channel TLS required")
 }
 
-// TestServer_Start_TunnelTLSOptionalFallsBackToPlaintext verifies that,
-// without RequireAuth, a broken tunnel TLS config degrades to plaintext
-// with a logged error instead of failing the whole server (matching
-// WrapListener's behavior for the HTTP listener).
-func TestServer_Start_TunnelTLSOptionalFallsBackToPlaintext(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.HTTPAddr = "127.0.0.1:0"
-	cfg.AdminAddr = "127.0.0.1:0"
-	cfg.MuxConfig.KeepAliveInterval = 0
-	cfg.RequireAuth = false
-	cfg.TunnelTLSEnabled = true
-	cfg.AutoTLS = false
-	cfg.TLSCertFile = "/nonexistent/cert.pem"
-	cfg.TLSKeyFile = "/nonexistent/key.pem"
-
-	s := NewServer(cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- s.Start(ctx)
-	}()
-
-	time.Sleep(200 * time.Millisecond)
-	assert.False(t, s.isClosed())
-
-	cancel()
-	err := <-errCh
-	assert.NoError(t, err)
-}
-
 func TestServer_Shutdown_Idempotent(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
