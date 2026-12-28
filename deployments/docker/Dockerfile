@@ -64,6 +64,7 @@ RUN adduser -D -g '' wormhole \
 
 # Copy binary from builder
 COPY --from=builder /wormhole /usr/local/bin/wormhole
+COPY --chmod=0444 LICENSE NOTICE THIRD_PARTY_LICENSES /usr/share/doc/wormhole/
 
 # Switch to non-root user
 USER wormhole
