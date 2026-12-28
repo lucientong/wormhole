@@ -537,6 +537,7 @@ func (c *Client) forwardUpgradeRequest(ctx context.Context, httpReq *http.Reques
 // the shared pooled transport and writes the response to bw. It returns true
 // when the tunnel stream is safe to reuse for the next HTTP/1.1 request.
 func (c *Client) roundTripAndWrite(ctx context.Context, httpReq *http.Request, bw *bufio.Writer, localAddr string) bool {
+	httpReq.Header.Del("X-Wormhole-Stream-Keepalive")
 	httpReq.URL.Scheme = protocolHTTP
 	httpReq.URL.Host = localAddr
 	httpReq.RequestURI = "" // Must clear for http.Transport.
@@ -715,6 +716,8 @@ func (c *Client) roundTripWithInspect(httpReq *http.Request, bw *bufio.Writer, l
 		}
 	}
 
+	// The negotiated marker belongs to the tunnel wire only.
+	resp.Header.Del("X-Wormhole-Stream-Keepalive")
 	c.inspector.Capture(httpReq, reqBody, resp, respBody, time.Since(start), nil)
 	return reusable
 }

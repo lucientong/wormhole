@@ -379,7 +379,7 @@ func (h *Handler) allowedCORSOrigin(r *http.Request) string {
 // permitted.
 func (h *Handler) isOriginAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	if origin == "" {
+	if len(r.Header.Values("Origin")) == 0 {
 		return true
 	}
 
@@ -387,22 +387,26 @@ func (h *Handler) isOriginAllowed(r *http.Request) bool {
 	configured := h.corsOrigin
 	h.mu.RUnlock()
 
-	if configured == "*" {
-		return true
-	}
-	if configured != "" && strings.EqualFold(origin, configured) {
-		return true
-	}
-
-	u, err := url.Parse(origin)
-	if err != nil {
+	if len(r.Header.Values("Origin")) != 1 {
 		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") ||
+		u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") ||
+		!strings.EqualFold(origin, u.Scheme+"://"+u.Host) {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	// A wildcard for read-only CORS is not permission to mutate or upgrade.
+	if configured != "" {
+		return strings.EqualFold(origin, configured)
 	}
 	if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
 		return true
-	}
-	if configured != "" {
-		return false
 	}
 	return isLocalHostname(u.Hostname())
 }

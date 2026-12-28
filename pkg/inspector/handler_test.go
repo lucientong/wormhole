@@ -668,3 +668,24 @@ func TestHandler_CORS_VaryOrigin(t *testing.T) {
 	assert.Equal(t, "http://localhost:4040", rr.Header().Get("Access-Control-Allow-Origin"))
 	assert.Contains(t, rr.Header().Get("Vary"), "Origin")
 }
+
+func TestExplicitOriginBoundary(t *testing.T) {
+	h := &Handler{}
+	h.SetCORSOrigin("https://console.test:8443")
+	for _, origin := range []string{"http://console.test:8443", "https://console.test", "https://u@console.test:8443", "https://console.test:8443/path", "https://console.test:8443?x", "null", "https://localhost"} {
+		r := httptest.NewRequest(http.MethodPost, "https://console.test:8443/", nil)
+		r.Header.Set("Origin", origin)
+		assert.False(t, h.isOriginAllowed(r), origin)
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://console.test:8443/", nil)
+	assert.True(t, h.isOriginAllowed(r))
+	r.Header.Set("Origin", "https://console.test:8443")
+	assert.True(t, h.isOriginAllowed(r))
+	r.Header.Add("Origin", "https://other.test")
+	assert.False(t, h.isOriginAllowed(r))
+	for _, bad := range []string{"*", "https://a:99999", "https://a:", "https://a/", "file://a", "https://u@a", "https://a#"} {
+		h.SetCORSOrigin(bad)
+		r.Header.Set("Origin", bad)
+		require.False(t, h.isOriginAllowed(r))
+	}
+}
