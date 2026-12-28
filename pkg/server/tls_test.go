@@ -1,18 +1,23 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -264,11 +269,6 @@ func TestTLSManager_TunnelTLSConfig_ManualFiles(t *testing.T) {
 	assert.Len(t, tlsConfig.Certificates, 1)
 }
 
-// TestTLSManager_WrapTunnelListenerStrict_PropagatesError verifies that,
-// unlike WrapListener, WrapTunnelListenerStrict surfaces TLS configuration
-// errors to the caller instead of silently falling back to plaintext, so
-// server startup can fail closed when RequireAuth demands an encrypted
-// control channel.
 func TestTLSManager_WrapTunnelListenerStrict_PropagatesError(t *testing.T) {
 	config := DefaultConfig()
 	config.TunnelTLSEnabled = true
@@ -343,4 +343,206 @@ func TestTLSManager_AutoTLS_HostPolicy(t *testing.T) {
 	assert.Error(t, m.manager.HostPolicy(t.Context(), "-bad.tunnel.example.com"))
 	assert.Error(t, m.manager.HostPolicy(t.Context(), "evil.com"))
 	assert.Error(t, m.manager.HostPolicy(t.Context(), "tunnel.example.com.evil.com"))
+}
+
+func TestTLSManager_WrapListenerStrict(t *testing.T) {
+	cfg := DefaultConfig()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	plain, err := NewTLSManager(cfg).WrapListenerStrict(ln)
+	require.NoError(t, err)
+	require.Same(t, ln, plain)
+	cfg.TLSEnabled = true
+	failed, err := NewTLSManager(cfg).WrapListenerStrict(ln)
+	require.Error(t, err)
+	require.Same(t, ln, failed)
+	cfg.TLSCertFile, cfg.TLSKeyFile = testTLSPair(t)
+	secure, err := NewTLSManager(cfg).WrapListenerStrict(ln)
+	require.NoError(t, err)
+	require.NotSame(t, ln, secure)
+	cfg.TLSKeyFile = ""
+	closed := NewTLSManager(cfg).WrapListener(ln)
+	require.Same(t, ln, closed)
+	require.ErrorIs(t, ln.Close(), net.ErrClosed)
+}
+
+func testTLSPair(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	generateTestCert(t, cert, key)
+	return cert, key
+}
+
+func testTLSConfig(t *testing.T) Config {
+	t.Helper()
+	cfg := DefaultConfig()
+	// Reserve distinct loopback ports until all three addresses are known.
+	held := make([]net.Listener, 0, 3)
+	for _, dest := range []*string{&cfg.ListenAddr, &cfg.HTTPAddr, &cfg.AdminAddr} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		held = append(held, ln)
+		*dest = ln.Addr().String()
+	}
+	for _, ln := range held {
+		require.NoError(t, ln.Close())
+	}
+	return cfg
+}
+
+func requireTLSStartupFailure(t *testing.T, cfg Config, challengeAddr, want string) {
+	t.Helper()
+	s := NewServer(cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	err := s.start(ctx, challengeAddr)
+	require.ErrorContains(t, err, want)
+	if want != "listen admin" && want != "listen http" && want != "listen ACME" {
+		require.ErrorIs(t, err, ErrTLSConfig)
+	}
+	select {
+	case <-s.listenersReady:
+		t.Fatal("published readiness on startup failure")
+	default:
+	}
+	require.True(t, s.isClosed())
+	require.ErrorIs(t, s.serverCtx().Err(), context.Canceled)
+	require.NoError(t, s.Shutdown())
+	for _, addr := range []string{cfg.ListenAddr, cfg.HTTPAddr, cfg.AdminAddr} {
+		ln, err := net.Listen("tcp", addr)
+		require.NoError(t, err, "rebind %s", addr)
+		require.NoError(t, ln.Close())
+	}
+}
+
+func TestServer_TLSStartupFailsClosed(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cert, key := testTLSPair(t)
+	_, otherKey := testTLSPair(t)
+	broken := filepath.Join(t.TempDir(), "broken.pem")
+	require.NoError(t, os.WriteFile(broken, []byte("bad PEM"), 0600))
+	for _, tc := range []struct{ name, cert, key, domain, want string }{
+		{"missing-cert", "", key, "", "not provided"},
+		{"missing-key", cert, "", "", "not provided"},
+		{"not-found", cert + ".absent", key, "", "load TLS cert"},
+		{"bad-cert", broken, key, "", "load TLS cert"},
+		{"bad-key", cert, broken, "", "load TLS cert"},
+		{"mismatched", cert, otherKey, "", "load TLS cert"},
+		{"local-auto", "", "", "localhost", "valid domain"},
+		{"invalid-auto", "", "", "invalid..test", "valid domain"},
+		{"ip-auto", "", "", "127.0.0.1", "valid domain"},
+	} {
+		for _, mode := range []string{"http", "tunnel", "tunnel-auth", "both"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				cfg := testTLSConfig(t)
+				cfg.TLSEnabled = mode == "http" || mode == "both"
+				cfg.TunnelTLSEnabled = mode != "http"
+				cfg.RequireAuth = mode == "tunnel-auth"
+				cfg.AuthTokens = []string{"synthetic"}
+				cfg.TLSCertFile, cfg.TLSKeyFile = tc.cert, tc.key
+				cfg.AutoTLS, cfg.Domain = tc.domain != "", tc.domain
+				requireTLSStartupFailure(t, cfg, "127.0.0.1:0", tc.want)
+			})
+		}
+	}
+}
+
+func TestServer_TLSRollbackOnBindError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, step := range []string{"http", "admin", "ACME"} {
+		t.Run(step, func(t *testing.T) {
+			cfg := testTLSConfig(t)
+			cfg.TLSEnabled, cfg.TunnelTLSEnabled, cfg.AutoTLS = true, true, true
+			cfg.Domain = "tunnel.example.test"
+			// Deliberately collide with an earlier bind. Never contact ACME or bind port 80.
+			switch step {
+			case "http":
+				cfg.HTTPAddr = cfg.ListenAddr
+			case "admin":
+				cfg.AdminAddr = cfg.HTTPAddr
+			}
+			requireTLSStartupFailure(t, cfg, cfg.AdminAddr, "listen "+step)
+		})
+	}
+}
+
+func TestServer_TLSListeners(t *testing.T) {
+	cert, key := testTLSPair(t)
+	pemBytes, err := os.ReadFile(cert)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(pemBytes))
+	client := &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12}
+	for _, mode := range []string{"http", "tunnel", "both", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := testTLSConfig(t)
+			cfg.TLSCertFile, cfg.TLSKeyFile = cert, key
+			cfg.TLSEnabled = mode == "http" || mode == "both"
+			cfg.TunnelTLSEnabled = mode == "tunnel" || mode == "both"
+			s := NewServer(cfg)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- s.Start(ctx) }()
+			select {
+			case <-s.listenersReady:
+			case err := <-done:
+				cancel()
+				t.Fatalf("early exit: %v", err)
+			case <-time.After(5 * time.Second):
+				cancel()
+				t.Fatal("startup timeout")
+			}
+			defer func() {
+				cancel()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("shutdown timeout")
+				}
+			}()
+			if cfg.TunnelTLSEnabled {
+				assertTLSPlaintextRejected(t, cfg.ListenAddr, false)
+				require.Zero(t, atomic.LoadUint64(&s.stats.TotalClients))
+				conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", cfg.ListenAddr, client)
+				require.NoError(t, err)
+				require.True(t, conn.ConnectionState().HandshakeComplete)
+				_ = conn.Close()
+			}
+			if cfg.TLSEnabled {
+				assertTLSPlaintextRejected(t, cfg.HTTPAddr, true)
+			}
+			transport := &http.Transport{TLSClientConfig: client}
+			defer transport.CloseIdleConnections()
+			scheme := "http"
+			if cfg.TLSEnabled {
+				scheme = "https"
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+cfg.HTTPAddr+"/", nil)
+			require.NoError(t, err)
+			resp, err := (&http.Client{Transport: transport, Timeout: 3 * time.Second}).Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, cfg.TLSEnabled, resp.TLS != nil)
+		})
+	}
+}
+
+func assertTLSPlaintextRejected(t *testing.T, addr string, isHTTP bool) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	data, err := io.ReadAll(io.LimitReader(c, 1024))
+	require.False(t, errors.Is(err, os.ErrDeadlineExceeded))
+	if isHTTP {
+		require.True(t, strings.HasPrefix(string(data), "HTTP/1.0 400") && strings.Contains(string(data), "HTTPS server"), string(data))
+	} else {
+		require.Empty(t, data)
+	}
 }
