@@ -192,6 +192,13 @@ func (c *ClientSession) popHTTPStream(tunnelID string) *pooledHTTPStream {
 }
 
 func (c *ClientSession) putHTTPStream(tunnelID string, ps *pooledHTTPStream) bool {
+	// Serialize admission with removeTunnelFromClient. A response finishing
+	// after route removal must not recreate the deleted pool.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tunnelID != "" && !slices.ContainsFunc(c.Tunnels, func(t *TunnelInfo) bool { return t.ID == tunnelID }) {
+		return false
+	}
 	if c.httpPoolClosed.Load() || ps.stream.IsClosed() {
 		return false
 	}
@@ -717,6 +724,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	// Perform authentication handshake (if required).
 	teamName, role, subdomain, httpReuse, authOK := s.handleClientAuth(mux, sessionID, clientIP, remoteAddr)
 	if !authOK {
+		s.drainAuthFailure(mux)
 		_ = mux.Close()
 		return
 	}
@@ -984,6 +992,17 @@ func (s *Server) authenticateClient(mux *tunnel.Mux, sessionID string) (*authent
 	return &authenticatedPeer{Claims: claims, httpReuse: slices.Contains(authReq.Capabilities, proto.HTTPStreamReuse)}, subdomain, nil
 }
 
+func (s *Server) drainAuthFailure(mux *tunnel.Mux) {
+	// handleClientAuth has already recorded the failure and rate limit.
+	// The reply and stream close are queued asynchronously. Allow a
+	// bounded drain until the rejected peer disconnects or we stop.
+	select {
+	case <-mux.CloseNotify():
+	case <-s.serverCtx().Done():
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
 // sendAuthFailure encodes and best-effort writes a failure AuthResponse
 // to the auth stream. Errors are intentionally swallowed: the caller
 // already has (or is about to construct) a more specific error to
@@ -992,7 +1011,9 @@ func (s *Server) authenticateClient(mux *tunnel.Mux, sessionID string) (*authent
 func (s *Server) sendAuthFailure(stream *tunnel.Stream, reason string) {
 	resp := proto.NewAuthResponse(false, reason, "", "", "")
 	if data, encErr := resp.Encode(); encErr == nil {
-		_, _ = stream.Write(data)
+		ctx, cancel := context.WithTimeout(s.serverCtx(), 100*time.Millisecond)
+		defer cancel()
+		_, _ = stream.WriteContext(ctx, data)
 	}
 }
 
@@ -1466,6 +1487,9 @@ func removeTunnelFromClient(client *ClientSession, tunnelID string) *TunnelInfo 
 // until full disconnect (removeClient), matching legacy single-tunnel
 // behavior.
 func (s *Server) releaseTunnelResources(client *ClientSession, removed *TunnelInfo) {
+	if pool, ok := client.httpPool.LoadAndDelete(removed.ID); ok {
+		client.drainHTTPPoolChannel(pool.(chan *pooledHTTPStream))
+	}
 	s.registry.ReleaseTunnel(client, removed)
 
 	atomic.AddUint64(&s.stats.ActiveTunnels, ^uint64(0))

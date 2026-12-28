@@ -152,6 +152,19 @@ func TestNewServer_OIDCWiredToAuthenticator(t *testing.T) {
 	claims, err := s.authenticator.ValidateToken(jwt)
 	require.NoError(t, err, "OIDC-issued JWT must validate — this fails if OIDC was never wired to the authenticator")
 	assert.Equal(t, "user@example.com", claims.TeamName)
+	cfg.AuthSecret = ""
+	cfg.AuthTokens = []string{"local-psk"}
+	mixed := NewServer(cfg)
+	defer mixed.Shutdown()
+	_, err = mixed.authenticator.ValidateToken("local-psk")
+	require.NoError(t, err)
+	for _, bad := range []string{"", "bad", "a.b.c", sigInput + ".invalid"} {
+		_, err = mixed.authenticator.ValidateToken(bad)
+		require.Error(t, err)
+	}
+	claims, err = mixed.authenticator.ValidateToken(jwt)
+	require.NoError(t, err)
+	require.Equal(t, "user@example.com", claims.TeamName)
 }
 
 // TestApplyClusterNodeIDDefault verifies ClusterNodeID falls back to

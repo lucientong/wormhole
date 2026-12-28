@@ -279,11 +279,6 @@ func (a *Auth) ValidateToken(token string) (*Claims, error) {
 		return claims, nil
 	}
 
-	// If only simple mode is configured (no HMAC secret), reject unmatched tokens.
-	if len(a.config.AllowedTokens) > 0 && len(a.config.Secret) < 16 {
-		return nil, ErrInvalidToken
-	}
-
 	// OIDC JWT validation when configured and token looks like a JWT.
 	a.mu.RLock()
 	oidcValidator := a.oidc
@@ -291,6 +286,12 @@ func (a *Auth) ValidateToken(token string) (*Claims, error) {
 
 	if oidcValidator != nil && isJWT(token) {
 		return oidcValidator.ValidateToken(token)
+	}
+
+	// A simple-token authenticator may also validate OIDC, but must never
+	// fall back to HMAC verification with an absent signing key.
+	if len(a.config.Secret) < 16 {
+		return nil, ErrInvalidToken
 	}
 
 	// HMAC-signed token validation.

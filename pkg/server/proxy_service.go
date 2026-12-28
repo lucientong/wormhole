@@ -531,7 +531,9 @@ func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWr
 	}
 
 	// Write the original HTTP upgrade request to the tunnel stream.
-	if writeErr := r.Write(stream); writeErr != nil {
+	req := r.Clone(r.Context())
+	setForwardingHeaders(r, req.Header)
+	if writeErr := req.Write(stream); writeErr != nil {
 		log.Error().Err(writeErr).Msg("Write WebSocket upgrade request failed")
 		return fmt.Errorf("write websocket upgrade: %w", writeErr)
 	}
@@ -798,12 +800,15 @@ func (ps *proxyService) proxyToNode(nodeAddr string, w http.ResponseWriter, r *h
 		target := &url.URL{Scheme: schemeHTTP, Host: net.JoinHostPort(host, port)} // #nosec G704 -- nodeAddr validated above
 		rp := httputil.NewSingleHostReverseProxy(target)
 		rp.Transport = ps.proxyTransport
-		if ps.cfg.ClusterSecret != "" {
-			originalDirector := rp.Director
-			secret := ps.cfg.ClusterSecret
-			rp.Director = func(req *http.Request) {
-				originalDirector(req)
-				req.Header.Set(clusterSecretHeader, secret)
+		// Rebuild the boundary headers after ReverseProxy strips hop headers.
+		// In particular Connection must not be able to suppress the peer secret.
+		rp.Director = nil
+		rp.Rewrite = func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = pr.In.Host
+			setForwardingHeaders(pr.In, pr.Out.Header)
+			if ps.cfg.ClusterSecret != "" {
+				pr.Out.Header.Set(clusterSecretHeader, ps.cfg.ClusterSecret)
 			}
 		}
 		rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
@@ -840,20 +845,22 @@ func (ps *proxyService) verifyClusterSecret(w http.ResponseWriter, r *http.Reque
 		r.Header.Del(clusterSecretHeader)
 		return true
 	}
-	got := r.Header.Get(clusterSecretHeader)
-	if got == "" {
+	values := r.Header.Values(clusterSecretHeader)
+	r.Header.Del(clusterSecretHeader)
+	if len(values) == 0 {
 		return true
 	}
-	if subtle.ConstantTimeCompare([]byte(got), []byte(ps.cfg.ClusterSecret)) != 1 {
+	if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(ps.cfg.ClusterSecret)) != 1 {
 		log.Warn().Str("remote", r.RemoteAddr).Msg("Cluster: rejected request with invalid cluster secret")
 		http.Error(w, "invalid cluster credentials", http.StatusForbidden)
 		return false
 	}
-	// Verified genuine peer hop: strip the secret so it is not relayed
-	// further into the tunnel client's local service.
-	r.Header.Del(clusterSecretHeader)
+	// This request-local decision cannot be supplied as an HTTP header.
+	*r = *r.WithContext(context.WithValue(r.Context(), verifiedPeerKey{}, true))
 	return true
 }
+
+type verifiedPeerKey struct{}
 
 // tryAcquireStreamSlot reserves one concurrent data-plane stream slot for
 // client, enforcing both cfg.MaxConcurrentStreams (global) and
@@ -1057,6 +1064,25 @@ func cloneAndCleanRequestHeaders(r *http.Request) http.Header {
 		out[k] = cp
 	}
 
+	setForwardingHeaders(r, out)
+	return out
+}
+
+func setForwardingHeaders(r *http.Request, out http.Header) {
+	trusted, _ := r.Context().Value(verifiedPeerKey{}).(bool)
+	for k := range out {
+		switch strings.ToLower(k) {
+		case "x-wormhole-cluster-secret", "x-wormhole-stream-keepalive", "forwarded", "x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host":
+			delete(out, k)
+		}
+	}
+	if trusted {
+		for _, name := range []string{"X-Real-IP", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host"} {
+			if value := r.Header.Get(name); value != "" {
+				out.Set(name, value)
+			}
+		}
+	}
 	if clientIP := extractIP(r.RemoteAddr); clientIP != "" {
 		if prior := out.Get("X-Forwarded-For"); prior != "" {
 			out.Set("X-Forwarded-For", prior+", "+clientIP)
@@ -1077,7 +1103,6 @@ func cloneAndCleanRequestHeaders(r *http.Request) http.Header {
 	if r.Host != "" && out.Get("X-Forwarded-Host") == "" {
 		out.Set("X-Forwarded-Host", r.Host)
 	}
-	return out
 }
 
 // copyHeaders copies HTTP headers from src to dst, skipping hop-by-hop headers
