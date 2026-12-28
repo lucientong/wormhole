@@ -277,3 +277,53 @@ func TestSQLiteAuditStore_DeleteOlderThan(t *testing.T) {
 	require.Len(t, remaining, 1)
 	assert.Equal(t, "recent", remaining[0].SessionID)
 }
+
+func TestSQLiteAuditTimestamp(t *testing.T) {
+	instant := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.FixedZone("offset", 3600))
+	var ts auditTimestamp
+	text := instant.Format(time.RFC3339Nano)
+	for _, src := range []any{instant, text, []byte(text)} {
+		require.NoError(t, ts.Scan(src))
+		require.Equal(t, instant.UTC(), ts.Time)
+	}
+	for _, src := range []any{nil, "invalid", []byte(""), 123} {
+		require.Error(t, ts.Scan(src))
+	}
+}
+
+func TestSQLiteAuditLegacyRows(t *testing.T) {
+	s, err := NewSQLiteAuditStore(SQLiteAuditStoreConfig{Path: ":memory:"})
+	require.NoError(t, err)
+	defer s.Close()
+	start := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	end := start.Add(time.Second + 123456789*time.Nanosecond)
+	for i, ts := range []time.Time{start, end, end} {
+		require.NoError(t, s.Store(AuditEvent{Timestamp: ts, Type: EventAuthSuccess, SessionID: []string{"old", "first", "last"}[i]}))
+	}
+	_, err = s.db.ExecContext(t.Context(), "UPDATE audit_events SET details=NULL WHERE id=1")
+	require.NoError(t, err)
+	events, err := s.Query(AuditQuery{From: start, To: end})
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	require.Equal(t, "last", events[0].SessionID)
+	require.Equal(t, "first", events[1].SessionID)
+	require.Equal(t, end, events[0].Timestamp)
+	require.Equal(t, start, events[2].Timestamp)
+	require.Nil(t, events[0].Details)
+	require.Nil(t, events[2].Details)
+	events, err = s.Query(AuditQuery{From: end, To: end, Limit: 1, Offset: 1})
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, "first", events[0].SessionID)
+	removed, err := s.DeleteOlderThan(end)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), removed)
+	_, err = s.db.ExecContext(t.Context(), "UPDATE audit_events SET details='{'")
+	require.NoError(t, err)
+	_, err = s.Query(AuditQuery{})
+	require.ErrorContains(t, err, "decode audit details")
+	_, err = s.db.ExecContext(t.Context(), "UPDATE audit_events SET details='',timestamp='corrupt'")
+	require.NoError(t, err)
+	_, err = s.Query(AuditQuery{})
+	require.ErrorContains(t, err, "parse audit timestamp")
+}
