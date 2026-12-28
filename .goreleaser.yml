@@ -45,6 +45,8 @@ archives:
         format: zip
     files:
       - LICENSE
+      - NOTICE
+      - THIRD_PARTY_LICENSES
       - README.md
 
 checksum:
@@ -96,12 +98,13 @@ brews:
       owner: lucientong
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    folder: Formula
+    directory: Formula
     homepage: https://github.com/lucientong/wormhole
     description: Zero-config tunnel tool to expose local services to the internet
     license: Apache-2.0
     install: |
       bin.install "wormhole"
+      doc.install "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"
     test: |
       system "#{bin}/wormhole", "version"
 
@@ -109,6 +112,7 @@ nfpms:
   - id: packages
     package_name: wormhole
     vendor: Wormhole
+    maintainer: "lucientong <56748827+lucientong@users.noreply.github.com>"
     homepage: https://github.com/lucientong/wormhole
     description: Zero-config tunnel tool to expose local services to the internet
     license: Apache-2.0
@@ -120,3 +124,19 @@ nfpms:
       - src: deployments/systemd/wormhole-server.service
         dst: /etc/systemd/system/wormhole-server.service
         type: config
+      - src: LICENSE
+        dst: /usr/share/doc/wormhole/LICENSE
+        file_info:
+          mode: 0644
+      - src: NOTICE
+        dst: /usr/share/doc/wormhole/NOTICE
+        file_info:
+          mode: 0644
+      - src: THIRD_PARTY_LICENSES
+        dst: /usr/share/doc/wormhole/THIRD_PARTY_LICENSES
+        file_info:
+          mode: 0644
+      - src: README.md
+        dst: /usr/share/doc/wormhole/README.md
+        file_info:
+          mode: 0644
