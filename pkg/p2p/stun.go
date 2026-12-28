@@ -95,7 +95,7 @@ func (s *STUNClient) Discover(ctx context.Context) (*NATInfo, error) {
 		Msg("STUN binding result 1")
 
 	// Binding request to second server (from same local port).
-	addr2, _, err := s.bindingRequestFromPort(ctx, s.config.Servers[1], localAddr1.Port)
+	addr2, _, err := s.bindFrom(ctx, s.config.Servers[1], localAddr1)
 	if err != nil {
 		// Second server failed — we still know the public address from server 1.
 		log.Debug().Err(err).Str("server", s.config.Servers[1]).Msg("Second STUN server failed")
@@ -137,59 +137,40 @@ func (s *STUNClient) DiscoverEndpoint(ctx context.Context) (*Endpoint, error) {
 
 // bindingRequest sends a STUN binding request and returns the mapped address.
 func (s *STUNClient) bindingRequest(ctx context.Context, server string) (*Endpoint, *Endpoint, error) {
-	// Resolve STUN server address.
-	serverAddr, err := net.ResolveUDPAddr("udp", server)
-	if err != nil {
-		return nil, nil, fmt.Errorf("resolve %s: %w", server, err)
-	}
-
-	// Create UDP connection.
-	lc := net.ListenConfig{}
-	conn, err := lc.ListenPacket(ctx, "udp", ":0")
-	if err != nil {
-		return nil, nil, fmt.Errorf("listen udp: %w", err)
-	}
-	defer conn.Close()
-
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
-	local := &Endpoint{IP: localAddr.IP.String(), Port: localAddr.Port}
-
-	mapped, err := s.doBinding(ctx, conn, serverAddr)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return mapped, local, nil
+	return s.bindFrom(ctx, server, nil)
 }
 
-// bindingRequestFromPort sends a STUN binding request from a specific local port.
-func (s *STUNClient) bindingRequestFromPort(ctx context.Context, server string, localPort int) (*Endpoint, *Endpoint, error) {
-	serverAddr, err := net.ResolveUDPAddr("udp", server)
-	if err != nil {
-		return nil, nil, fmt.Errorf("resolve %s: %w", server, err)
+// A connected socket accepts replies only from this STUN endpoint. Pin both
+// the address and port for the second observation, including IPv6 scope.
+func (s *STUNClient) bindFrom(ctx context.Context, server string, source *Endpoint) (*Endpoint, *Endpoint, error) {
+	d := net.Dialer{}
+	if source != nil {
+		addr, err := net.ResolveUDPAddr("udp", source.String())
+		if err != nil {
+			return nil, nil, err
+		}
+		d.LocalAddr = addr
 	}
-
-	listenAddr := net.JoinHostPort("", fmt.Sprintf("%d", localPort))
-	lc := net.ListenConfig{}
-	conn, err := lc.ListenPacket(ctx, "udp", listenAddr)
+	conn, err := d.DialContext(ctx, "udp", server)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listen udp on port %d: %w", localPort, err)
+		return nil, nil, fmt.Errorf("connect STUN: %w", err)
 	}
 	defer conn.Close()
-
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
-	local := &Endpoint{IP: localAddr.IP.String(), Port: localAddr.Port}
-
-	mapped, err := s.doBinding(ctx, conn, serverAddr)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	local := udpEndpoint(conn.LocalAddr().(*net.UDPAddr))
+	if source != nil && local != *source {
+		return nil, nil, fmt.Errorf("STUN local endpoint changed")
+	}
+	mapped, err := s.doBinding(ctx, conn)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	return mapped, local, nil
+	return mapped, &local, nil
 }
 
 // doBinding performs the actual STUN binding request with retries.
-func (s *STUNClient) doBinding(ctx context.Context, conn net.PacketConn, server *net.UDPAddr) (*Endpoint, error) {
+func (s *STUNClient) doBinding(ctx context.Context, conn net.Conn) (*Endpoint, error) {
 	txID := newTransactionID()
 	req := buildBindingRequest(txID)
 
@@ -210,13 +191,13 @@ func (s *STUNClient) doBinding(ctx context.Context, conn net.PacketConn, server 
 		}
 
 		// Send request.
-		if _, err := conn.WriteTo(req, server); err != nil {
+		if _, err := conn.Write(req); err != nil {
 			continue
 		}
 
 		// Read response.
 		buf := make([]byte, 1024)
-		n, _, err := conn.ReadFrom(buf)
+		n, err := conn.Read(buf)
 		if err != nil {
 			continue
 		}
@@ -236,7 +217,7 @@ func (s *STUNClient) doBinding(ctx context.Context, conn net.PacketConn, server 
 // classifyNAT determines the NAT type based on two STUN binding results.
 func classifyNAT(local, mapped1, mapped2 *Endpoint) NATType {
 	// If local == mapped, we have a public IP (no NAT).
-	if local.Port == mapped1.Port && isPublicIP(local.IP) {
+	if *local == *mapped1 && *mapped1 == *mapped2 && isPublicIP(local.IP) {
 		return NATNone
 	}
 

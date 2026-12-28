@@ -114,7 +114,6 @@ func (h *HolePuncher) PunchMulti(ctx context.Context, localConn net.PacketConn, 
 			case result <- addr:
 			default:
 			}
-			cancel() // Got a response — stop sending.
 		}
 	}()
 

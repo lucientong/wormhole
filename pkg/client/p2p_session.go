@@ -185,11 +185,18 @@ func (p *p2pSession) MaybeSendOffer(ctx context.Context, relay RelayChannel) {
 
 	pubKeyB64 := base64.StdEncoding.EncodeToString(keyPair.Public)
 
+	// Discovery now knows the selected interface. Keep private addresses
+	// and IPv6 zone names local, as with the old wildcard-bound socket.
+	local := natInfo.LocalAddr
+	local.IP = "::"
+	if net.ParseIP(natInfo.LocalAddr.IP).To4() != nil {
+		local.IP = "0.0.0.0"
+	}
 	req := proto.NewP2POfferRequest(
 		tunnelID,
 		natInfo.Type.String(),
 		natInfo.PublicAddr.String(),
-		natInfo.LocalAddr.String(),
+		local.String(),
 		pubKeyB64,
 		p.config.ConnectTarget,
 	)

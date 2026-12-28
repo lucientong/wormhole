@@ -56,8 +56,7 @@ func DefaultManagerConfig() ManagerConfig {
 type Manager struct {
 	config ManagerConfig
 
-	stunClient  *STUNClient
-	holePuncher *HolePuncher
+	stunClient *STUNClient
 
 	// NAT info discovered at startup.
 	natInfo *NATInfo
@@ -72,10 +71,9 @@ type Manager struct {
 // NewManager creates a new P2P manager.
 func NewManager(config ManagerConfig) *Manager {
 	return &Manager{
-		config:      config,
-		stunClient:  NewSTUNClient(config.STUNConfig),
-		holePuncher: NewHolePuncher(config.HolePunchConfig),
-		mode:        ModeRelay,
+		config:     config,
+		stunClient: NewSTUNClient(config.STUNConfig),
+		mode:       ModeRelay,
 	}
 }
 
@@ -171,22 +169,9 @@ func (m *Manager) AttemptP2PWithCandidates(ctx context.Context, peerEndpoint End
 	ctx, cancel := context.WithTimeout(ctx, m.config.FallbackTimeout)
 	defer cancel()
 
-	// Create local UDP socket.
-	lc := net.ListenConfig{}
-	conn, err := lc.ListenPacket(ctx, "udp", ":0")
+	conn, peerAddr, err := m.punchRoutes(ctx, peerEndpoint, candidateEndpoints, cipher)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listen udp: %w", err)
-	}
-
-	// Set cipher on hole puncher for authenticated probes.
-	m.holePuncher.SetCipher(cipher)
-
-	// Attempt hole punch.
-	peerAddr, punchErr := m.holePuncher.PunchMulti(ctx, conn, peerEndpoint, candidateEndpoints)
-	if punchErr != nil {
-		_ = conn.Close()
-		log.Warn().Err(punchErr).Msg("Hole punch failed, falling back to relay")
-		return nil, nil, punchErr
+		return nil, nil, err
 	}
 
 	// P2P established!
