@@ -98,22 +98,21 @@ type Mux struct {
 	recvHeader [FrameHeaderSize]byte
 
 	// Buffer & frame pools for zero-alloc send and zero-copy pooled recv.
-	bufPoolSize int
-	dataBufPool sync.Pool
-	recvBufPool sync.Pool
-	framePool   sync.Pool
+	bufPoolSize  int
+	dataBufPool  sync.Pool
+	recvBufPool  sync.Pool
+	recvReserved atomic.Int64 // live receive buffers across all streams
+	framePool    sync.Pool
 
 	// Shutdown
 	shutdownOnce sync.Once
 
-	// ctrlFrameDrops counts control frames dropped because ctrlCh stayed full
-	// past controlFrameEnqueueTimeout.
+	// ctrlFrameDrops counts failed control enqueues. A deferred window
+	// update counts once when it enters retry, not on every retry tick.
 	ctrlFrameDrops uint64
 }
 
-// CtrlFrameDrops returns the number of control frames (WINDOW_UPDATE/PONG)
-// dropped so far because the control-frame queue stayed full past
-// controlFrameEnqueueTimeout. See the ctrlFrameDrops field doc comment.
+// CtrlFrameDrops reports failed control enqueues, including deferred credits.
 func (m *Mux) CtrlFrameDrops() uint64 {
 	return atomic.LoadUint64(&m.ctrlFrameDrops)
 }
@@ -829,6 +828,10 @@ func (m *Mux) waitForPong(expectedID uint32) bool {
 
 // sendData sends a data frame using pooled buffer and pooled Frame struct.
 func (m *Mux) sendData(streamID uint32, data []byte) error {
+	return m.sendDataContext(context.Background(), streamID, data)
+}
+
+func (m *Mux) sendDataContext(ctx context.Context, streamID uint32, data []byte) error {
 	if m.IsClosed() {
 		return ErrMuxClosed
 	}
@@ -843,6 +846,9 @@ func (m *Mux) sendData(streamID uint32, data []byte) error {
 	select {
 	case m.sendCh <- frame:
 		return nil
+	case <-ctx.Done():
+		m.releaseSendFrame(frame)
+		return ctx.Err()
 	case <-m.closeCh:
 		m.releaseSendFrame(frame)
 		return m.getCloseErr()

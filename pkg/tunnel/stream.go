@@ -81,7 +81,11 @@ type Stream struct {
 	writeTimeout time.Time
 	writeLock    sync.Mutex
 
-	// Receive window tracking & auto-tuning (lock-free atomics)
+	// readLock serializes credit admission, updates and retries. recvCredit
+	// excludes consumed bytes until their update actually enters ctrlCh.
+	recvCredit    int64
+	recvReserved  int64
+	retryPending  bool
 	recvWindow    atomic.Int64
 	curRecvWindow atomic.Uint32
 	lastWinUpdate atomic.Int64
@@ -104,6 +108,7 @@ func newStream(id uint32, config StreamConfig, mux *Mux) *Stream {
 		mux:        mux,
 		state:      streamStateOpen,
 		sendWindow: int64(config.WindowSize),
+		recvCredit: int64(config.WindowSize),
 		closeCh:    make(chan struct{}),
 	}
 	s.curRecvWindow.Store(config.WindowSize)
@@ -200,6 +205,7 @@ func (s *Stream) drainChunks(p []byte) int {
 		c.off += copied
 		s.recvBytes -= copied
 		if c.off >= len(c.buf) {
+			s.releaseCapacity(c.buf)
 			if c.poolPtr != nil && s.mux != nil {
 				s.mux.putRecvBuf(c.poolPtr)
 			}
@@ -228,12 +234,13 @@ func (s *Stream) drainChunks(p []byte) int {
 // Caller must hold s.readLock.
 func (s *Stream) releaseRecvQueue() {
 	for i := s.recvHead; i < len(s.recvQueue); i++ {
+		s.releaseCapacity(s.recvQueue[i].buf)
 		if s.recvQueue[i].poolPtr != nil && s.mux != nil {
 			s.mux.putRecvBuf(s.recvQueue[i].poolPtr)
 		}
 		s.recvQueue[i] = recvChunk{}
 	}
-	s.recvQueue = s.recvQueue[:0]
+	s.recvQueue = nil
 	s.recvHead = 0
 	s.recvBytes = 0
 }
@@ -330,7 +337,7 @@ func (s *Stream) WriteContext(ctx context.Context, p []byte) (int, error) {
 		}
 
 		// Send the data
-		if err := s.mux.sendData(s.id, p[written:written+toSend]); err != nil {
+		if err := s.mux.sendDataContext(ctx, s.id, p[written:written+toSend]); err != nil {
 			return written, err
 		}
 
@@ -433,8 +440,9 @@ func (s *Stream) closeWithError(err error) error {
 		state := atomic.LoadUint32(&s.state)
 		switch state {
 		case streamStateClosed:
+			// Both halves may have finished with unread data. Only a full
+			// Close relinquishes the caller's right to drain those replies.
 			s.stateLock.Unlock()
-			return
 		case streamStateRemoteClose:
 			atomic.StoreUint32(&s.state, streamStateClosed)
 			s.stateLock.Unlock()
@@ -563,22 +571,55 @@ func (s *Stream) receiveDataOwned(data []byte, poolPtr *[]byte) error {
 		return ErrStreamClosed
 	}
 
-	// Enforce a generous upper bound to prevent unbounded memory growth from
-	// a misbehaving peer ignoring flow control.
-	maxBuf := uint64(s.config.MaxWindowSize)
-	if maxBuf == 0 {
-		maxBuf = uint64(DefaultStreamConfig().MaxWindowSize)
-	}
-	if uint64(s.recvBytes)+uint64(len(data)) > maxBuf*2 {
+	if int64(len(data)) > s.recvCredit {
 		s.readLock.Unlock()
-		return errors.New("read buffer full")
+		return errors.New("stream receive credit exceeded")
 	}
-
-	s.recvQueue = append(s.recvQueue, recvChunk{buf: data, poolPtr: poolPtr})
+	if !s.appendChunk(data, poolPtr) {
+		s.readLock.Unlock()
+		return errors.New("receive buffer budget exceeded")
+	}
+	s.recvCredit -= int64(len(data))
 	s.recvBytes += len(data)
 	s.readCond.Signal()
 	s.readLock.Unlock()
 	return nil
+}
+
+// Charge backing capacity, not just payload bytes. Allow a partially read
+// head and tail and bounded fragmentation. Tiny writes share the tail buffer.
+const muxReceiveBudget = 128 << 20
+
+func (s *Stream) appendChunk(data []byte, poolPtr *[]byte) bool {
+	if len(s.recvQueue) > s.recvHead {
+		tail := &s.recvQueue[len(s.recvQueue)-1]
+		if tail.poolPtr != nil && cap(tail.buf)-len(tail.buf) >= len(data) {
+			tail.buf = append(tail.buf, data...)
+			s.mux.putRecvBuf(poolPtr)
+			return true
+		}
+	}
+	size := int64(cap(data))
+	if s.mux != nil {
+		if s.recvReserved+size > 2*(int64(s.curRecvWindow.Load())+int64(s.mux.bufPoolSize)) {
+			return false
+		}
+		if s.mux.recvReserved.Add(size) > muxReceiveBudget {
+			s.mux.recvReserved.Add(-size)
+			return false
+		}
+	}
+	s.recvReserved += size
+	s.recvQueue = append(s.recvQueue, recvChunk{buf: data, poolPtr: poolPtr})
+	return true
+}
+
+func (s *Stream) releaseCapacity(data []byte) {
+	size := int64(cap(data))
+	s.recvReserved -= size
+	if s.mux != nil {
+		s.mux.recvReserved.Add(-size)
+	}
 }
 
 // receiveWindowUpdate is called when a window update is received.
@@ -624,63 +665,77 @@ func (s *Stream) receiveError(code uint32, message string) {
 	s.receiveClose()
 }
 
-// updateRecvWindow updates the receive window and sends a WINDOW_UPDATE frame
-// once half the current receive window has been consumed. Callers must NOT
-// hold s.readLock. If the control queue is temporarily full, the un-acked
-// credits are restored to s.recvWindow so they are retried on the next Read.
+// updateRecvWindow batches consumed bytes. Never block the receive loop on a
+// control enqueue while holding readLock. A saturated queue gets one retry
+// worker per affected stream, even when the last available byte was read.
 func (s *Stream) updateRecvWindow(bytesRead int) {
 	if bytesRead <= 0 || s.mux == nil {
 		return
 	}
-
-	accum := s.recvWindow.Add(int64(bytesRead))
-	cur := s.curRecvWindow.Load()
-	threshold := int64(cur / 2)
-	if threshold == 0 || accum < threshold {
-		return
-	}
-
-	if !s.recvWindow.CompareAndSwap(accum, 0) {
-		return
-	}
-
-	totalInc := uint64(accum)
-
-	grownFrom, grownTo := s.growRecvWindow(cur)
-	totalInc += uint64(grownTo - grownFrom)
-
-	if totalInc > math.MaxUint32 {
-		s.recvWindow.Add(int64(totalInc - math.MaxUint32)) // #nosec G115 - bounded difference
-		totalInc = math.MaxUint32
-	}
-
-	sent, _ := s.mux.trySendWindowUpdate(s.id, uint32(totalInc)) // #nosec G115 - clamped above
-	if !sent && !s.mux.IsClosed() {
-		if grownTo != 0 && s.curRecvWindow.CompareAndSwap(grownTo, grownFrom) {
-			totalInc -= uint64(grownTo - grownFrom)
-		}
-		s.recvWindow.Add(int64(totalInc)) // #nosec G115 - bounded by window size
+	s.readLock.Lock()
+	defer s.readLock.Unlock()
+	s.recvWindow.Add(int64(bytesRead))
+	if !s.publishCredit() && !s.retryPending {
+		s.retryPending = true
+		atomic.AddUint64(&s.mux.ctrlFrameDrops, 1)
+		go s.retryCredit()
 	}
 }
 
-func (s *Stream) growRecvWindow(cur uint32) (grownFrom, grownTo uint32) {
-	if maxWin := s.config.MaxWindowSize; cur > 0 && cur < maxWin {
-		now := time.Now().UnixNano()
-		prev := s.lastWinUpdate.Load()
-		if prev != 0 && now-prev < windowAutoTuneInterval.Nanoseconds() {
-			next := uint64(cur) * 2
-			if next > uint64(maxWin) {
-				next = uint64(maxWin)
+// publishCredit requires readLock. Only commit growth if the update is queued.
+func (s *Stream) publishCredit() bool {
+	cur := s.curRecvWindow.Load()
+	consumed := s.recvWindow.Load()
+	state := atomic.LoadUint32(&s.state)
+	if consumed < max(1, int64(cur/2)) || state == streamStateClosed || state == streamStateRemoteClose || s.mux.IsClosed() {
+		return true
+	}
+	next := cur
+	now := time.Now().UnixNano()
+	if prev := s.lastWinUpdate.Load(); prev != 0 && now-prev < windowAutoTuneInterval.Nanoseconds() && cur < s.config.MaxWindowSize {
+		next = uint32(min(uint64(cur)*2, uint64(s.config.MaxWindowSize)))
+	}
+	inc := min(int64(math.MaxUint32), consumed+int64(next-cur))
+	select {
+	case s.mux.ctrlCh <- NewWindowUpdateFrame(s.id, uint32(inc)):
+		s.recvWindow.Add(int64(next-cur) - inc)
+		s.curRecvWindow.Store(next)
+		s.lastWinUpdate.Store(now)
+		s.recvCredit += inc
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Stream) retryCredit() {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case <-s.mux.closeCh:
+			return
+		case <-ticker.C:
+			s.readLock.Lock()
+			ok := s.publishCredit()
+			if ok {
+				s.retryPending = false
 			}
-			if next > uint64(cur) && s.curRecvWindow.CompareAndSwap(cur, uint32(next)) {
-				grownFrom = cur
-				grownTo = uint32(next)
+			s.readLock.Unlock()
+			if ok {
+				return
+			}
+			if time.Now().After(deadline) {
+				// A permanently wedged control channel cannot even deliver
+				// a stream reset. Unblock both peers via transport teardown.
+				_ = s.mux.closeWithError(errors.New("window update queue stalled"))
+				return
 			}
 		}
-		s.lastWinUpdate.Store(now)
 	}
-
-	return grownFrom, grownTo
 }
 
 // RemoteError represents an error received from the remote end.

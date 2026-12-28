@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -796,4 +797,102 @@ func BenchmarkRingBuffer_Read(b *testing.B) {
 		}
 		rb.Read(buf)
 	}
+}
+
+func TestLastCreditRetryAndBound(t *testing.T) {
+	m := newBareTestMux()
+	cfg := DefaultStreamConfig()
+	cfg.WindowSize = 8
+	s := newStream(1, cfg, m)
+	defer s.Close()
+	for range cap(m.ctrlCh) {
+		m.ctrlCh <- NewPingFrame(1)
+	}
+	require.NoError(t, s.receiveData([]byte("12345678")))
+	_, err := s.Read(make([]byte, 8))
+	require.NoError(t, err)
+	assert.Error(t, s.receiveData([]byte("x")), "no new credit yet")
+	for range cap(m.ctrlCh) {
+		<-m.ctrlCh
+	}
+	select {
+	case f := <-m.ctrlCh:
+		inc, e := ParseWindowUpdate(f)
+		require.NoError(t, e)
+		require.Equal(t, uint32(8), inc)
+	case <-time.After(time.Second):
+		t.Fatal("last credit lost without another read")
+	}
+	require.NoError(t, s.receiveData([]byte("12345678")))
+	require.Error(t, s.receiveData([]byte("x")))
+}
+func TestUnreadAfterBothHalfCloses(t *testing.T) {
+	m := newBareTestMux()
+	s := newStream(1, DefaultStreamConfig(), m)
+	require.NoError(t, s.receiveData([]byte("reply")))
+	require.NoError(t, s.CloseWrite())
+	s.receiveClose()
+	b := make([]byte, 2)
+	_, err := io.ReadFull(s, b)
+	require.NoError(t, err)
+	require.Equal(t, "re", string(b))
+	require.NoError(t, s.Close())
+	require.NoError(t, s.Close())
+	require.Zero(t, s.recvBytes)
+	require.Empty(t, s.recvQueue)
+}
+
+func TestReceiveBudgetAndTinyFrames(t *testing.T) {
+	m := newBareTestMux()
+	a := newStream(1, DefaultStreamConfig(), m)
+	b := newStream(3, DefaultStreamConfig(), m)
+	defer a.Close()
+	defer b.Close()
+	m.recvReserved.Store(muxReceiveBudget - int64(m.bufPoolSize))
+	for range 256 {
+		require.NoError(t, a.receiveData([]byte("a")))
+	}
+	require.Len(t, a.recvQueue, 1)
+	require.Error(t, b.receiveData([]byte("b")))
+	require.NoError(t, a.Close())
+	require.NoError(t, b.receiveData([]byte("c")))
+	require.NoError(t, b.Close())
+	require.Equal(t, int64(muxReceiveBudget-m.bufPoolSize), m.recvReserved.Load())
+}
+
+func TestCreditStallCancelsMux(t *testing.T) {
+	m := newBareTestMux()
+	l, r := net.Pipe()
+	defer r.Close()
+	m.conn = l
+	defer m.Close()
+	for range cap(m.ctrlCh) {
+		m.ctrlCh <- NewPingFrame(1)
+	}
+	cfg := DefaultStreamConfig()
+	cfg.WindowSize = 1
+	s := newStream(1, cfg, m)
+	m.streams.Store(s.id, s)
+	require.NoError(t, s.receiveData([]byte{1}))
+	_, err := s.Read(make([]byte, 1))
+	require.NoError(t, err)
+	select {
+	case <-s.Done():
+		require.ErrorContains(t, m.getCloseErr(), "window update queue stalled")
+	case <-time.After(4 * time.Second):
+		t.Fatal("permanent saturation left the stream waiting")
+	}
+	require.Zero(t, m.recvReserved.Load())
+}
+
+func TestBlockedDataEnqueueHonorsContext(t *testing.T) {
+	m := newBareTestMux()
+	for range cap(m.sendCh) {
+		m.sendCh <- NewCloseFrame(3)
+	}
+	s := newStream(1, DefaultStreamConfig(), m)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	_, err := s.WriteContext(ctx, []byte("reject"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
