@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   wormhole-server:
     build:
@@ -9,23 +7,35 @@ services:
         VERSION: ${VERSION:-dev}
         COMMIT: ${COMMIT:-unknown}
         BUILD_TIME: ${BUILD_TIME:-unknown}
-    image: wormhole/wormhole:${VERSION:-latest}
+    image: lucientong/wormhole:${VERSION:-latest}
     container_name: wormhole-server
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
     ports:
-      - "7000:7000"  # Tunnel connections
-      - "80:80"      # HTTP traffic
-      - "443:443"    # HTTPS traffic (optional)
-      - "7001:7001"  # Admin API
+      - "7000:7000"
+      - "80:8080"
+    # For a public deployment enable authentication and provide certificates.
+    # See README.md. The auth DB opens only with --require-auth and an HMAC secret.
+    command:
+      - server
+      - --http-port=8080
+      - --persistence=sqlite
+      - --persistence-path=/data/wormhole.db
+      - --audit
+      - --audit-persistence=sqlite
+      - --audit-path=/data/audit.db
     environment:
-      - WORMHOLE_DOMAIN=${WORMHOLE_DOMAIN:-localhost}
-      - WORMHOLE_TLS_ENABLED=${WORMHOLE_TLS_ENABLED:-false}
-      - WORMHOLE_TLS_EMAIL=${WORMHOLE_TLS_EMAIL:-}
+      WORMHOLE_DOMAIN: "${WORMHOLE_DOMAIN:-localhost}"
+      WORMHOLE_TLS: "${WORMHOLE_TLS:-}"
+      WORMHOLE_TLS_ENABLED: "${WORMHOLE_TLS_ENABLED:-false}"
+      WORMHOLE_TLS_EMAIL: "${WORMHOLE_TLS_EMAIL:-}"
     volumes:
       - wormhole-data:/data
       - wormhole-certs:/certs
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:7001/health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7001/health"]
       interval: 30s
       timeout: 10s
       retries: 3

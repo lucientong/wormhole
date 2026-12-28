@@ -48,7 +48,9 @@ brew install lucientong/tap/wormhole
 docker run --rm -it lucientong/wormhole client --server tunnel.example.com:7000 --local 8080
 
 # Run server
-docker run -d -p 7000:7000 -p 80:80 lucientong/wormhole server --domain tunnel.example.com
+docker run -d --cap-drop ALL --security-opt no-new-privileges:true \
+  -p 127.0.0.1:7000:7000 -p 127.0.0.1:80:8080 \
+  lucientong/wormhole server --http-port 8080
 ```
 
 **Go Install**
@@ -186,20 +188,29 @@ That's it! Your local service is now accessible from the internet.
 
 ### Docker (Recommended)
 
-```bash
-# Using Docker Compose
-docker-compose -f deployments/docker/docker-compose.yml up -d
+Compose publishes ports 7000 and 80 without authentication by default. Restrict access before starting. Build from this checkout. The admin API listens only on `127.0.0.1:7001` inside the container.
 
-# Or directly
-docker run -d \
-  -p 7000:7000 \
-  -p 80:80 \
-  -p 443:443 \
-  -e WORMHOLE_DOMAIN=tunnel.example.com \
-  lucientong/wormhole server
+```bash
+VERSION=local docker compose -f deployments/docker/docker-compose.yml up --build -d
 ```
 
+For public use, enable authentication and TLS. The alternative below uses the locally built image. Stop the Compose service first to free port 7000. Supply a stable `WORMHOLE_AUTH_SECRET` securely and keep the certificate and key outside the build context.
+
+```bash
+docker run -d --cap-drop ALL --security-opt no-new-privileges:true \
+  -p 7000:7000 -p 443:8080 -v wormhole-data:/data \
+  -v /etc/wormhole/certs:/certs:ro -e WORMHOLE_AUTH_SECRET \
+  lucientong/wormhole:local server --http-port 8080 --domain tunnel.example.com \
+  --tls --cert /certs/fullchain.pem --key /certs/privkey.pem --require-auth \
+  --persistence sqlite --persistence-path /data/wormhole.db \
+  --audit --audit-persistence sqlite --audit-path /data/audit.db
+```
+
+The non-root `wormhole` user needs write access to `/data` and read access to the certificate and key. Check ownership on existing volumes and bind mounts. Compose stores audit events in `/data/audit.db`. The auth store uses `/data/wormhole.db` only with `--require-auth` and an HMAC secret. Enable TLS on clients too. Native ACME HTTP-01 needs a separate listener on container port 80. Mapping to 8080 alone cannot provide it. Use manual certificates here.
+
 ### Systemd
+
+Replace the example domain and email in the unit. HTTPS uses 443 and ACME uses 80. State lives under `/var/lib/wormhole`. Configure `--require-auth` and an HMAC secret before exposing the service.
 
 ```bash
 # Install binary
@@ -223,7 +234,7 @@ sudo systemctl start wormhole-server
 wormhole server \
   --port 7000 \
   --domain tunnel.example.com \
-  --tls
+  --http-port 443 --tls
 ```
 
 ### Server Config File
@@ -317,7 +328,8 @@ Only fields present in the file override the defaults — anything omitted keeps
 | `--shutdown-timeout` | How long to wait for in-flight HTTP/admin requests to finish during graceful shutdown before forcing them closed | `15s` |
 | `--min-client-version` | Reject clients reporting an older semantic version, e.g. `0.6.0`; clients with a non-semver version (e.g. dev builds) are never rejected | (disabled) |
 | `--reserved-subdomains` | Subdomains only `admin`-role tokens may claim (requires `--require-auth`); pass an empty string to disable | `admin,api,www,status,metrics,health` |
-| `--tls` | Enable TLS (auto-cert if domain is set) | false |
+| `--tls` | HTTP TLS. Explicit flags (including false) override `WORMHOLE_TLS`, then `WORMHOLE_TLS_ENABLED`. Invalid booleans prevent startup | false |
+| `--tls-email` | ACME registration email, defaults to `WORMHOLE_TLS_EMAIL` | None |
 | `--tunnel-tls` | Enable TLS for tunnel control listener (defaults to `--tls`, and also defaults to `true` when `--require-auth` is set with a real `--domain` — see [Security](#security)) | see description |
 | `--cert` | Path to TLS certificate file | None |
 | `--key` | Path to TLS private key file | None |
