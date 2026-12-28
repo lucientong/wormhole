@@ -48,7 +48,9 @@ brew install lucientong/tap/wormhole
 docker run --rm -it lucientong/wormhole client --server tunnel.example.com:7000 --local 8080
 
 # 运行服务端
-docker run -d -p 7000:7000 -p 80:80 lucientong/wormhole server --domain tunnel.example.com
+docker run -d --cap-drop ALL --security-opt no-new-privileges:true \
+  -p 127.0.0.1:7000:7000 -p 127.0.0.1:80:8080 \
+  lucientong/wormhole server --http-port 8080
 ```
 
 **Go Install**
@@ -169,20 +171,29 @@ wormhole connect peer-a --local 9090               # 在 peer B 上执行
 
 ### Docker（推荐）
 
-```bash
-# 使用 Docker Compose
-docker-compose -f deployments/docker/docker-compose.yml up -d
+以下 Compose 示例会发布 7000 和 80，默认未开启认证。请先限制网络访问。用本地源码构建，管理端仅在容器内监听 `127.0.0.1:7001`。
 
-# 或直接运行
-docker run -d \
-  -p 7000:7000 \
-  -p 80:80 \
-  -p 443:443 \
-  -e WORMHOLE_DOMAIN=tunnel.example.com \
-  lucientong/wormhole server
+```bash
+VERSION=local docker compose -f deployments/docker/docker-compose.yml up --build -d
 ```
 
+公网部署应启用认证和 TLS。以下替代方案使用本地构建的镜像，请先停止 Compose 服务释放 7000 端口。先通过安全渠道设置稳定的 `WORMHOLE_AUTH_SECRET`，在构建上下文之外准备证书和私钥。
+
+```bash
+docker run -d --cap-drop ALL --security-opt no-new-privileges:true \
+  -p 7000:7000 -p 443:8080 -v wormhole-data:/data \
+  -v /etc/wormhole/certs:/certs:ro -e WORMHOLE_AUTH_SECRET \
+  lucientong/wormhole:local server --http-port 8080 --domain tunnel.example.com \
+  --tls --cert /certs/fullchain.pem --key /certs/privkey.pem --require-auth \
+  --persistence sqlite --persistence-path /data/wormhole.db \
+  --audit --audit-persistence sqlite --audit-path /data/audit.db
+```
+
+非 root 用户 `wormhole` 需要能写 `/data`、读证书和私钥。旧卷和绑定挂载可能需要调整属主。Compose 把审计写入 `/data/audit.db`。只有 `--require-auth` 配合 HMAC 密钥才会使用 `/data/wormhole.db`。客户端也要启用 TLS。原生 ACME 的 HTTP-01 另需容器内监听 80，仅映射到 8080 无法满足，请使用手工证书。
+
 ### Systemd
+
+先将单元文件里的示例域名和邮箱替换为自己的配置。HTTPS 使用 443，ACME 使用 80。状态目录为 `/var/lib/wormhole`。对外开放前请配置 `--require-auth` 和 HMAC 密钥。
 
 ```bash
 # 安装二进制文件
@@ -206,7 +217,7 @@ sudo systemctl start wormhole-server
 wormhole server \
   --port 7000 \
   --domain tunnel.example.com \
-  --tls
+  --http-port 443 --tls
 ```
 
 ### 服务器配置文件
@@ -298,7 +309,8 @@ wormhole server -c server.yml
 | `--shutdown-timeout` | 优雅关闭时，等待进行中的 HTTP/管理请求完成的时长，超时后强制关闭 | `15s` |
 | `--min-client-version` | 拒绝声明版本低于此值的 client，例如 `0.6.0`；版本号不是标准 semver 的 client（如 dev 构建）永远不会被拒绝 | （禁用） |
 | `--reserved-subdomains` | 仅 `admin` 角色 token 可占用的子域名（需配合 `--require-auth`）；传空字符串可关闭该限制 | `admin,api,www,status,metrics,health` |
-| `--tls` | 启用 TLS（设置域名时自动申请证书） | false |
+| `--tls` | HTTP TLS，优先级为显式参数（包括 false）、`WORMHOLE_TLS`、`WORMHOLE_TLS_ENABLED`。非法布尔值拒绝启动 | false |
+| `--tls-email` | ACME 注册邮箱，未指定时读取 `WORMHOLE_TLS_EMAIL` | 无 |
 | `--tunnel-tls` | 隧道控制链路 TLS（默认跟随 `--tls`；**当 `--require-auth` 且配置了真实 `--domain` 时也默认开启**，见 [安全](#安全)） | 见说明 |
 | `--cert` | TLS 证书文件路径 | 无 |
 | `--key` | TLS 私钥文件路径 | 无 |

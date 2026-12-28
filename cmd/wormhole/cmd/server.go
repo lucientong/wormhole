@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
@@ -23,6 +24,7 @@ var (
 	serverHost                 string
 	serverDomain               string
 	serverTLSEnabled           bool
+	serverTLSEmail             string
 	serverTLSCert              string
 	serverTLSKey               string
 	serverHTTPPort             int
@@ -89,7 +91,7 @@ Examples:
   wormhole server --tls --cert /path/to/cert.pem --key /path/to/key.pem
 
   # Start server with Let's Encrypt auto-cert
-  wormhole server --tls --domain tunnel.example.com
+  wormhole server --tls --http-port 443 --domain tunnel.example.com
 
   # Start server with authentication
   wormhole server --require-auth --auth-tokens token1,token2
@@ -116,7 +118,8 @@ func init() {
 	serverCmd.Flags().IntVarP(&serverPort, "port", "p", 7000, "Port to listen on for client connections")
 	serverCmd.Flags().StringVar(&serverHost, "host", "0.0.0.0", "Host to bind to")
 	serverCmd.Flags().StringVarP(&serverDomain, "domain", "d", "", "Domain for generating tunnel URLs (env: WORMHOLE_DOMAIN)")
-	serverCmd.Flags().BoolVar(&serverTLSEnabled, "tls", false, "Enable TLS (auto-cert with Let's Encrypt if domain is set)")
+	serverCmd.Flags().BoolVar(&serverTLSEnabled, "tls", false, "Enable HTTP TLS (env: WORMHOLE_TLS, then WORMHOLE_TLS_ENABLED)")
+	serverCmd.Flags().StringVar(&serverTLSEmail, "tls-email", "", "Let's Encrypt registration email (env: WORMHOLE_TLS_EMAIL)")
 	serverCmd.Flags().StringVar(&serverTLSCert, "cert", "", "Path to TLS certificate file")
 	serverCmd.Flags().StringVar(&serverTLSKey, "key", "", "Path to TLS private key file")
 	serverCmd.Flags().IntVar(&serverHTTPPort, "http-port", 80, "Port for HTTP traffic")
@@ -222,14 +225,30 @@ func normalizeReservedSubdomains(v []string) []string {
 	return v
 }
 
+// serverTLSSetting uses the first explicit setting, including false. Reject
+// malformed values instead of silently serving plaintext.
+func serverTLSSetting(cmd *cobra.Command) (bool, error) {
+	if !cmd.Flags().Changed("tls") {
+		for _, name := range []string{"WORMHOLE_TLS", "WORMHOLE_TLS_ENABLED"} {
+			if raw := os.Getenv(name); raw != "" {
+				enabled, err := strconv.ParseBool(raw)
+				if err != nil {
+					return false, fmt.Errorf("%s must be a boolean", name)
+				}
+				return enabled, nil
+			}
+		}
+	}
+	return serverTLSEnabled, nil
+}
+
 // buildServerConfig assembles a server.Config from CLI flags.
-func buildServerConfig(cmd *cobra.Command) server.Config {
-	// Support environment variable fallbacks when flags weren't explicitly set.
-	if serverDomain == "" {
-		if envDomain := os.Getenv("WORMHOLE_DOMAIN"); envDomain != "" {
-			serverDomain = envDomain
-		} else {
-			serverDomain = defaultDomain
+func buildServerConfig(cmd *cobra.Command) (server.Config, error) {
+	domain := serverDomain
+	if domain == "" {
+		domain = os.Getenv("WORMHOLE_DOMAIN")
+		if domain == "" {
+			domain = defaultDomain
 		}
 	}
 	authSecret := serverAuthSecret
@@ -240,18 +259,21 @@ func buildServerConfig(cmd *cobra.Command) server.Config {
 	if !cmd.Flags().Changed("admin-token") && adminToken == "" {
 		adminToken = os.Getenv("WORMHOLE_ADMIN_TOKEN")
 	}
-	tlsEnabled := serverTLSEnabled
-	if !cmd.Flags().Changed("tls") {
-		if b, ok := envTLS(); ok {
-			tlsEnabled = b
-		}
+	tlsEnabled, err := serverTLSSetting(cmd)
+	if err != nil {
+		return server.Config{}, err
+	}
+	tlsEmail := serverTLSEmail
+	if !cmd.Flags().Changed("tls-email") {
+		tlsEmail = os.Getenv("WORMHOLE_TLS_EMAIL")
 	}
 
 	config := server.DefaultConfig()
 	config.ListenAddr = net.JoinHostPort(serverHost, strconv.Itoa(serverPort))
 	config.HTTPAddr = net.JoinHostPort(serverHost, strconv.Itoa(serverHTTPPort))
 	config.AdminAddr = net.JoinHostPort(serverAdminHost, strconv.Itoa(serverAdminPort))
-	config.Domain = serverDomain
+	config.Domain = domain
+	config.AutoTLSEmail = tlsEmail
 	config.TLSEnabled = tlsEnabled
 	config.TLSCertFile = serverTLSCert
 	config.TLSKeyFile = serverTLSKey
@@ -312,22 +334,39 @@ func buildServerConfig(cmd *cobra.Command) server.Config {
 	config.ClusterRedisDB = serverClusterRedisDB
 	config.ClusterSecret = serverClusterSecret
 
-	return config
+	return config, nil
+}
+
+// A configuration file replaces all flag and environment settings.
+func resolveServerConfig(cmd *cobra.Command) (server.Config, error) {
+	if serverConfigFile == "" {
+		return buildServerConfig(cmd)
+	}
+	fc, err := server.LoadServerFileConfig(serverConfigFile)
+	if err != nil {
+		return server.Config{}, fmt.Errorf("load server config %q: %w", serverConfigFile, err)
+	}
+	config := fc.ToServerConfig(server.DefaultConfig())
+	applyTunnelTLSDefaultsExplicit(&config, fc.TLS.TunnelTLSEnabled != nil, config.TunnelTLSEnabled)
+	return config, nil
 }
 
 func runServer(cmd *cobra.Command, _ []string) {
-	config := buildServerConfig(cmd)
-	if serverConfigFile != "" {
-		fc, err := server.LoadServerFileConfig(serverConfigFile)
-		if err != nil {
-			log.Fatal().Err(err).Str("path", serverConfigFile).Msg("Failed to load config file")
-		}
-		// The file fully replaces flag-derived settings (besides the
-		// TLS/persistence/audit defaults DefaultConfig() already applied),
-		// mirroring `wormhole client -c` — mixing flags and a config file
-		// for the same run would make it unclear which one wins.
-		config = fc.ToServerConfig(server.DefaultConfig())
-		applyTunnelTLSDefaultsExplicit(&config, fc.TLS.TunnelTLSEnabled != nil, config.TunnelTLSEnabled)
+	config, err := resolveServerConfig(cmd)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Invalid server configuration")
+	}
+
+	// The listener wrappers can fall back to plaintext. Check the shared
+	// certificate source before opening any sockets when TLS was requested.
+	manager := server.NewTLSManager(config)
+	if config.TLSEnabled {
+		_, err = manager.TLSConfig()
+	} else if config.TunnelTLSEnabled {
+		_, err = manager.TunnelTLSConfig()
+	}
+	if err != nil {
+		log.Fatal().Err(err).Msg("Invalid server TLS configuration")
 	}
 
 	// Warn if admin API is exposed on non-loopback without a token. Derived

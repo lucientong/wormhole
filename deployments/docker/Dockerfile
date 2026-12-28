@@ -57,7 +57,10 @@ FROM alpine:3.19
 RUN apk add --no-cache ca-certificates tzdata
 
 # Create non-root user
-RUN adduser -D -g '' wormhole
+RUN adduser -D -g '' wormhole \
+    && mkdir -p /data /certs \
+    && chown wormhole:wormhole /data /certs \
+    && chmod 0700 /data /certs
 
 # Copy binary from builder
 COPY --from=builder /wormhole /usr/local/bin/wormhole
@@ -65,17 +68,13 @@ COPY --from=builder /wormhole /usr/local/bin/wormhole
 # Switch to non-root user
 USER wormhole
 
-# Expose ports
-# 7000: Tunnel connections from clients
-# 80: HTTP traffic
-# 443: HTTPS traffic (optional)
-# 7001: Admin API
-EXPOSE 7000 80 443 7001
+# Tunnel, HTTP(S), and loopback-only admin. Publish only the first two.
+EXPOSE 7000 8080 7001
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://localhost:7001/health || exit 1
+    CMD wget -q -O /dev/null http://127.0.0.1:7001/health || exit 1
 
 # Default command (server mode)
 ENTRYPOINT ["wormhole"]
-CMD ["server"]
+CMD ["server", "--http-port", "8080"]

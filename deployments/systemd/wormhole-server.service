@@ -14,14 +14,24 @@ Environment=WORMHOLE_DOMAIN=tunnel.example.com
 Environment=WORMHOLE_TLS_ENABLED=true
 Environment=WORMHOLE_TLS_EMAIL=admin@example.com
 
-# Working directory
-WorkingDirectory=/opt/wormhole
+# Keep the non-root ACME cache and SQLite sidecars under the state directory.
+StateDirectory=wormhole
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/wormhole
+Environment=HOME=/var/lib/wormhole
+ReadWritePaths=/var/lib/wormhole
 
-# Executable
+# HTTPS uses 443. AutoTLS needs 80 separately for HTTP-01.
+# Add --require-auth and supply WORMHOLE_AUTH_SECRET to use the auth DB.
 ExecStart=/usr/local/bin/wormhole server \
     --port 7000 \
-    --http-port 80 \
+    --http-port 443 \
     --admin-port 7001 \
+    --persistence sqlite \
+    --persistence-path /var/lib/wormhole/wormhole.db \
+    --audit \
+    --audit-persistence sqlite \
+    --audit-path /var/lib/wormhole/audit.db \
     --domain ${WORMHOLE_DOMAIN} \
     --tls=${WORMHOLE_TLS_ENABLED}
 

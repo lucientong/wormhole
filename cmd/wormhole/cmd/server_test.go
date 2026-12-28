@@ -11,12 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTLSTestCmd returns a bare *cobra.Command carrying only the "tunnel-tls"
-// bool flag that buildServerConfig() inspects via Flags().Changed(). This
+// newTLSTestCmd returns a bare *cobra.Command carrying the TLS
+// flags that buildServerConfig() inspects via Flags().Changed(). This
 // lets tests control whether the flag was "explicitly set" by the operator
 // without going through full CLI argument parsing.
 func newTLSTestCmd() *cobra.Command {
 	cmd := &cobra.Command{}
+	cmd.Flags().BoolVar(&serverTLSEnabled, "tls", serverTLSEnabled, "")
+	cmd.Flags().StringVar(&serverTLSEmail, "tls-email", serverTLSEmail, "")
 	var throwaway bool
 	cmd.Flags().BoolVar(&throwaway, "tunnel-tls", false, "")
 	return cmd
@@ -32,6 +34,12 @@ func newTLSTestCmd() *cobra.Command {
 func withServerGlobals(t *testing.T, tlsEnabled, requireAuth bool, domain, certFile, keyFile string) {
 	t.Helper()
 
+	for _, name := range []string{"WORMHOLE_DOMAIN", "WORMHOLE_TLS", "WORMHOLE_TLS_ENABLED", "WORMHOLE_TLS_EMAIL", "WORMHOLE_AUTH_SECRET", "WORMHOLE_ADMIN_TOKEN"} {
+		t.Setenv(name, "")
+	}
+	origEmail := serverTLSEmail
+	serverTLSEmail = ""
+	t.Cleanup(func() { serverTLSEmail = origEmail })
 	origTLS, origAuth, origTunnelTLS := serverTLSEnabled, serverRequireAuth, serverTunnelTLS
 	origDomain, origCert, origKey := serverDomain, serverTLSCert, serverTLSKey
 	t.Cleanup(func() {
@@ -55,7 +63,8 @@ func TestBuildServerConfig_TunnelTLSDefault_RequireAuthWithDomain(t *testing.T) 
 	withServerGlobals(t, false, true, "tunnel.example.com", "", "")
 	cmd := newTLSTestCmd() // "tunnel-tls" not marked Changed.
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.True(t, config.TunnelTLSEnabled, "tunnel TLS should default on when require-auth + real domain")
 	assert.True(t, config.AutoTLS, "auto-TLS should be enabled to serve the tunnel TLS default")
@@ -70,7 +79,8 @@ func TestBuildServerConfig_TunnelTLSDefault_RequireAuthNoDomain(t *testing.T) {
 	withServerGlobals(t, false, true, "", "", "")
 	cmd := newTLSTestCmd()
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.False(t, config.TunnelTLSEnabled)
 	assert.False(t, config.AutoTLS)
@@ -83,7 +93,8 @@ func TestBuildServerConfig_TunnelTLSDefault_FollowsTLSEnabled(t *testing.T) {
 	withServerGlobals(t, true, false, "tunnel.example.com", "", "")
 	cmd := newTLSTestCmd()
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.True(t, config.TunnelTLSEnabled)
 }
@@ -94,10 +105,10 @@ func TestBuildServerConfig_TunnelTLSDefault_FollowsTLSEnabled(t *testing.T) {
 func TestBuildServerConfig_TunnelTLSExplicitOverride(t *testing.T) {
 	withServerGlobals(t, false, true, "tunnel.example.com", "", "")
 	cmd := newTLSTestCmd()
-	require := assert.New(t)
-	require.NoError(cmd.Flags().Set("tunnel-tls", "false"))
+	require.NoError(t, cmd.Flags().Set("tunnel-tls", "false"))
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.False(t, config.TunnelTLSEnabled)
 }
@@ -109,7 +120,8 @@ func TestBuildServerConfig_TunnelTLSDefault_ManualCertsNoDomainNeeded(t *testing
 	withServerGlobals(t, false, true, "tunnel.example.com", "/path/to/cert.pem", "/path/to/key.pem")
 	cmd := newTLSTestCmd()
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.True(t, config.TunnelTLSEnabled)
 	assert.False(t, config.AutoTLS, "manual certs provided, no need for auto-TLS")
@@ -137,7 +149,8 @@ func TestBuildServerConfig_ClusterFlags(t *testing.T) {
 	serverAuthRedisDB = 3
 	serverPersistence = "redis"
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.Equal(t, "shared-secret", config.ClusterSecret)
 	assert.Equal(t, "redis.internal:6379", config.AuthRedisAddr)
@@ -162,7 +175,8 @@ func TestBuildServerConfig_ResourceLimitFlags(t *testing.T) {
 	serverMaxStreamsPerCli = 7
 	serverShutdownTimeout = 30 * time.Second
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.Equal(t, 42, config.MaxConcurrentStreams)
 	assert.Equal(t, 7, config.MaxStreamsPerClient)
@@ -242,7 +256,84 @@ func TestBuildServerConfig_MinClientVersion(t *testing.T) {
 
 	serverMinClientVersion = "0.6.4"
 
-	config := buildServerConfig(cmd)
+	config, err := buildServerConfig(cmd)
+	require.NoError(t, err)
 
 	assert.Equal(t, "0.6.4", config.MinClientVersion)
+}
+
+func TestServerTLSPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, primary, legacy, flag string
+		want                        bool
+		invalid                     string
+	}{
+		{name: "unset"},
+		{name: "legacy", legacy: "true", want: true},
+		{name: "primary", primary: "1", legacy: "false", want: true},
+		{name: "primary false", primary: "false", legacy: "true"},
+		{name: "explicit false", primary: "true", legacy: "true", flag: "false"},
+		{name: "explicit true", primary: "false", flag: "true", want: true},
+		{name: "flag overrides invalid env", primary: "invalid", flag: "true", want: true},
+		{name: "primary overrides invalid legacy", primary: "true", legacy: "invalid", want: true},
+		{name: "invalid primary", primary: "invalid", legacy: "true", invalid: "WORMHOLE_TLS"},
+		{name: "invalid legacy", legacy: "invalid", invalid: "WORMHOLE_TLS_ENABLED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withServerGlobals(t, false, false, "example.test", "", "")
+			t.Setenv("WORMHOLE_TLS", tc.primary)
+			t.Setenv("WORMHOLE_TLS_ENABLED", tc.legacy)
+			cmd := newTLSTestCmd()
+			if tc.flag != "" {
+				require.NoError(t, cmd.Flags().Set("tls", tc.flag))
+			}
+			cfg, err := buildServerConfig(cmd)
+			if tc.invalid != "" {
+				require.ErrorContains(t, err, tc.invalid)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.TLSEnabled)
+			assert.Equal(t, tc.want, cfg.TunnelTLSEnabled)
+			assert.Equal(t, tc.want, cfg.AutoTLS)
+		})
+	}
+}
+
+func TestServerTLSEmailAndTunnelDefaults(t *testing.T) {
+	withServerGlobals(t, false, true, "", "", "")
+	t.Setenv("WORMHOLE_DOMAIN", "one.example.test")
+	t.Setenv("WORMHOLE_TLS", "true")
+	t.Setenv("WORMHOLE_TLS_EMAIL", "env@example.test")
+	cmd := newTLSTestCmd()
+	require.NoError(t, cmd.Flags().Set("tls", "false"))
+	cfg, err := buildServerConfig(cmd)
+	require.NoError(t, err)
+	assert.False(t, cfg.TLSEnabled)
+	assert.True(t, cfg.TunnelTLSEnabled)
+	assert.True(t, cfg.AutoTLS)
+	assert.Equal(t, "env@example.test", cfg.AutoTLSEmail)
+	t.Setenv("WORMHOLE_DOMAIN", "two.example.test")
+	for _, email := range []string{"flag@example.test", ""} {
+		require.NoError(t, cmd.Flags().Set("tls-email", email))
+		cfg, err = buildServerConfig(cmd)
+		require.NoError(t, err)
+		assert.Equal(t, email, cfg.AutoTLSEmail)
+		assert.Equal(t, "two.example.test", cfg.Domain)
+	}
+}
+
+func TestServerConfigFileIsolatedFromTLSFlagsAndEnv(t *testing.T) {
+	withServerGlobals(t, true, false, "", "", "")
+	t.Setenv("WORMHOLE_TLS", "invalid")
+	t.Setenv("WORMHOLE_TLS_EMAIL", "ignored@example.test")
+	orig := serverConfigFile
+	t.Cleanup(func() { serverConfigFile = orig })
+	serverConfigFile = t.TempDir() + "/server.yml"
+	require.NoError(t, os.WriteFile(serverConfigFile, []byte("domain: localhost\ntls:\n  enabled: false\n  auto_tls_email: file@example.test\n"), 0600))
+	cfg, err := resolveServerConfig(newTLSTestCmd())
+	require.NoError(t, err)
+	assert.False(t, cfg.TLSEnabled)
+	assert.False(t, cfg.TunnelTLSEnabled)
+	assert.Equal(t, "file@example.test", cfg.AutoTLSEmail)
 }
