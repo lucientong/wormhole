@@ -149,3 +149,61 @@ func TestRejectedTokenDeliveredBeforeShutdown(t *testing.T) {
 		t.Fatal("authentication drain blocked")
 	}
 }
+
+func TestProxyToNodeRewrite(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ClusterSecret = "synthetic-peer"
+	edge := newProxyService(nil, nil, cfg, nil, nil, nil)
+	defer edge.proxyTransport.CloseIdleConnections()
+	const host = "app.example.test:8443"
+	const uri = "/a%2Fb/%25?q=one&q=two&tag=a%2Bb"
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, host, r.Host)
+		assert.Equal(t, uri, r.RequestURI)
+		assert.Equal(t, []string{cfg.ClusterSecret}, r.Header.Values(clusterSecretHeader))
+		assert.Equal(t, "192.0.2.10", r.Header.Get("X-Real-IP"))
+		assert.Equal(t, "192.0.2.10", r.Header.Get("X-Forwarded-For"))
+		assert.Equal(t, host, r.Header.Get("X-Forwarded-Host"))
+		assert.Equal(t, "https", r.Header.Get("X-Forwarded-Proto"))
+		for _, name := range []string{"Forwarded", headerStreamKeepalive, "X-Hop", "Connection"} {
+			assert.Empty(t, r.Header.Values(name), name)
+		}
+		assert.Equal(t, "keep", r.Header.Get("X-Business"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer peer.Close()
+	addr := peer.Listener.Addr().String()
+	for range 2 {
+		req := httptest.NewRequest(http.MethodGet, "https://"+host+uri, nil)
+		req.RemoteAddr = "192.0.2.10:1234"
+		for _, name := range []string{"Forwarded", "X-Real-IP", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", clusterSecretHeader, headerStreamKeepalive, "X-Hop"} {
+			req.Header.Set(name, "forged")
+		}
+		req.Header.Set("X-Business", "keep")
+		req.Header.Set("Connection", "X-Hop, X-Real-IP, "+clusterSecretHeader)
+		rec := httptest.NewRecorder()
+		edge.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		require.Empty(t, req.Header.Values(clusterSecretHeader))
+
+		// Exercise the outbound clone independently of ingress authentication.
+		req.Header.Set(clusterSecretHeader, "forged")
+		rec = httptest.NewRecorder()
+		edge.proxyToNode(addr, rec, req)
+		require.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Equal(t, "forged", req.Header.Get(clusterSecretHeader))
+	}
+}
+
+func TestProxyToNodeBadGateway(t *testing.T) {
+	edge := newProxyService(nil, nil, DefaultConfig(), nil, nil, nil)
+	defer edge.proxyTransport.CloseIdleConnections()
+	peer := httptest.NewServer(http.NotFoundHandler())
+	addr := peer.Listener.Addr().String()
+	peer.Close()
+	for _, target := range []string{"http://" + addr, addr} {
+		rec := httptest.NewRecorder()
+		edge.proxyToNode(target, rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+	}
+}

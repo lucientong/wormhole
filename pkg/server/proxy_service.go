@@ -798,22 +798,22 @@ func (ps *proxyService) proxyToNode(nodeAddr string, w http.ResponseWriter, r *h
 		// a trusted cluster peer (see validateClusterNodeAddr); gosec's G704
 		// taint rule has no concept of sanitizers for this check.
 		target := &url.URL{Scheme: schemeHTTP, Host: net.JoinHostPort(host, port)} // #nosec G704 -- nodeAddr validated above
-		rp := httputil.NewSingleHostReverseProxy(target)
-		rp.Transport = ps.proxyTransport
-		// Rebuild the boundary headers after ReverseProxy strips hop headers.
-		// In particular Connection must not be able to suppress the peer secret.
-		rp.Director = nil
-		rp.Rewrite = func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			pr.Out.Host = pr.In.Host
-			setForwardingHeaders(pr.In, pr.Out.Header)
-			if ps.cfg.ClusterSecret != "" {
-				pr.Out.Header.Set(clusterSecretHeader, ps.cfg.ClusterSecret)
-			}
-		}
-		rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
-			log.Error().Err(proxyErr).Str("node_addr", nodeAddr).Msg("Cluster: cross-node proxy error")
-			http.Error(rw, "cluster proxy error", http.StatusBadGateway)
+		rp := &httputil.ReverseProxy{
+			Transport: ps.proxyTransport,
+			// Rebuild the boundary headers after ReverseProxy strips hop headers.
+			// In particular Connection must not be able to suppress the peer secret.
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(target)
+				pr.Out.Host = pr.In.Host
+				setForwardingHeaders(pr.In, pr.Out.Header)
+				if ps.cfg.ClusterSecret != "" {
+					pr.Out.Header.Set(clusterSecretHeader, ps.cfg.ClusterSecret)
+				}
+			},
+			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
+				log.Error().Err(proxyErr).Str("node_addr", nodeAddr).Msg("Cluster: cross-node proxy error")
+				http.Error(rw, "cluster proxy error", http.StatusBadGateway)
+			},
 		}
 		actual, _ := ps.nodeProxies.LoadOrStore(nodeAddr, rp)
 		proxy = actual.(*httputil.ReverseProxy)

@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"math/big"
@@ -419,6 +418,16 @@ func testBuildES256JWT(t *testing.T, key *ecdsa.PrivateKey, kid, issuer, audienc
 	return sigInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
+func testECFields(t *testing.T, pub *ecdsa.PublicKey) (string, string) {
+	t.Helper()
+	point, err := pub.Bytes()
+	require.NoError(t, err)
+	width := (pub.Params().BitSize + 7) / 8
+	require.Len(t, point, 1+2*width)
+	require.Equal(t, byte(4), point[0])
+	return base64.RawURLEncoding.EncodeToString(point[1 : 1+width]), base64.RawURLEncoding.EncodeToString(point[1+width:])
+}
+
 // testFakeECOIDCServer starts a minimal OIDC discovery server serving an EC JWK.
 func testFakeECOIDCServer(t *testing.T, key *ecdsa.PrivateKey, kid string) *httptest.Server {
 	t.Helper()
@@ -434,10 +443,8 @@ func testFakeECOIDCServer(t *testing.T, key *ecdsa.PrivateKey, kid string) *http
 		})
 	})
 
+	xB64, yB64 := testECFields(t, &key.PublicKey)
 	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
-		pub := &key.PublicKey
-		xB64 := base64.RawURLEncoding.EncodeToString(pub.X.Bytes())
-		yB64 := base64.RawURLEncoding.EncodeToString(pub.Y.Bytes())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"keys": []map[string]string{
@@ -471,11 +478,19 @@ func TestOIDCValidator_ES256ValidToken(t *testing.T) {
 }
 
 func TestOIDCValidator_ES384ValidToken(t *testing.T) {
-	// Build a minimal ES384 JWT using P-384 key to cover sha512.New384 path.
-	ecKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	testWideECJWT(t, elliptic.P384(), jwtAlgES384, crypto.SHA384, 48)
+}
+
+func TestOIDCValidator_ES512ValidToken(t *testing.T) {
+	testWideECJWT(t, elliptic.P521(), "ES512", crypto.SHA512, 66)
+}
+
+func testWideECJWT(t *testing.T, curve elliptic.Curve, alg string, hash crypto.Hash, keyLen int) {
+	t.Helper()
+	ecKey, err := ecdsa.GenerateKey(curve, rand.Reader)
 	require.NoError(t, err)
 
-	kid := "ec384-key"
+	kid := "ec-key"
 
 	var srv *httptest.Server
 	mux := http.NewServeMux()
@@ -483,22 +498,20 @@ func TestOIDCValidator_ES384ValidToken(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": srv.URL + "/.well-known/jwks.json"})
 	})
+	xB64, yB64 := testECFields(t, &ecKey.PublicKey)
 	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
-		pub := &ecKey.PublicKey
-		xB64 := base64.RawURLEncoding.EncodeToString(pub.X.Bytes())
-		yB64 := base64.RawURLEncoding.EncodeToString(pub.Y.Bytes())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"keys": []map[string]string{
-				{"kty": "EC", "kid": kid, "alg": jwtAlgES384, "use": "sig", "crv": "P-384", "x": xB64, "y": yB64},
+				{"kty": "EC", "kid": kid, "alg": alg, "use": "sig", "crv": curve.Params().Name, "x": xB64, "y": yB64},
 			},
 		})
 	})
 	srv = httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	// Build ES384 JWT.
-	hdr := map[string]string{"alg": jwtAlgES384, "kid": kid, "typ": "JWT"}
+	// Build the signed JWT.
+	hdr := map[string]string{"alg": alg, "kid": kid, "typ": "JWT"}
 	hdrJSON, _ := json.Marshal(hdr)
 	hdrB64 := base64.RawURLEncoding.EncodeToString(hdrJSON)
 
@@ -510,13 +523,12 @@ func TestOIDCValidator_ES384ValidToken(t *testing.T) {
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadJSON)
 	sigInput := hdrB64 + "." + payloadB64
 
-	h := sha512.New384()
+	h := hash.New()
 	h.Write([]byte(sigInput))
 	digest := h.Sum(nil)
 	r, s, err := ecdsa.Sign(rand.Reader, ecKey, digest)
 	require.NoError(t, err)
 
-	keyLen := 48 // P-384 = 48 bytes
 	rb := r.Bytes()
 	sb := s.Bytes()
 	sig := make([]byte, 2*keyLen)
@@ -625,4 +637,86 @@ func TestOIDCValidator_EmptyJWKSRetainsExistingKeys(t *testing.T) {
 	_, stillCached := v.keyCache["key-1"]
 	v.mu.RUnlock()
 	assert.True(t, stillCached)
+}
+
+func TestParseECJWKCoordinates(t *testing.T) {
+	// The P-521 base point has a leading zero in its fixed-width X field.
+	p := elliptic.P521().Params()
+	encode := base64.RawURLEncoding.EncodeToString
+	x, y := p.Gx.FillBytes(make([]byte, 66)), p.Gy.FillBytes(make([]byte, 66))
+	require.Zero(t, x[0])
+	for _, raw := range [][]byte{x, x[1:]} {
+		pub, err := parseECJWK(jwkKey{Crv: p.Name, X: encode(raw), Y: encode(y)})
+		require.NoError(t, err)
+		gotX, gotY := testECFields(t, pub)
+		assert.Equal(t, encode(x), gotX)
+		assert.Equal(t, encode(y), gotY)
+	}
+	high := func(coord []byte) string { return encode(append([]byte{2}, coord[1:]...)) }
+	for _, tc := range []struct{ name, curve, x, y string }{
+		{"empty X", p.Name, "", encode(y)},
+		{"empty Y", p.Name, encode(x), ""},
+		{"invalid X", p.Name, "!", encode(y)},
+		{"invalid Y", p.Name, encode(x), "!"},
+		{"newline", p.Name, encode(x) + "\n", encode(y)},
+		{"long X", p.Name, encode(append([]byte{0}, x...)), encode(y)},
+		{"long Y", p.Name, encode(x), encode(append([]byte{0}, y...))},
+		{"high X", p.Name, high(x), encode(y)},
+		{"high Y", p.Name, encode(x), high(y)},
+		{"unsupported", "P-224", encode(x), encode(y)},
+		{"off curve", p.Name, "AQ", "AQ"},
+		{"infinity", p.Name, "AA", "AA"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, err := parseECJWK(jwkKey{Crv: tc.curve, X: tc.x, Y: tc.y})
+			require.Error(t, err)
+			assert.Nil(t, pub)
+		})
+	}
+}
+
+func TestOIDCValidator_InvalidECDuplicate(t *testing.T) {
+	key := testGenECKey(t)
+	x, y := testECFields(t, &key.PublicKey)
+	good := jwkKey{Kty: "EC", Kid: "shared", Crv: key.Params().Name, X: x, Y: y}
+	bad := good
+	bad.X, bad.Y = "AA", "AA"
+	var keys atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys.Load()})
+	}))
+	defer srv.Close()
+	v := &OIDCValidator{client: srv.Client(), jwksURL: srv.URL}
+	for _, set := range [][]jwkKey{{good, bad}, {bad, good}} {
+		keys.Store(set)
+		require.NoError(t, v.refreshKeys())
+		got, err := v.getKey(good.Kid)
+		require.NoError(t, err)
+		require.True(t, key.PublicKey.Equal(got))
+	}
+	keys.Store([]jwkKey{bad})
+	before := v.cacheExp
+	require.Error(t, v.refreshKeys())
+	assert.Equal(t, before, v.cacheExp)
+	got, err := v.getKey(good.Kid)
+	require.NoError(t, err)
+	assert.True(t, key.PublicKey.Equal(got))
+	cold := &OIDCValidator{client: srv.Client(), jwksURL: srv.URL}
+	_, err = cold.getKey(good.Kid)
+	require.Error(t, err)
+}
+
+func TestOIDCValidator_ECSignatureErrors(t *testing.T) {
+	key := testGenECKey(t)
+	jwt := testBuildES256JWT(t, key, "kid", "issuer", "aud", "subject", time.Now().Add(time.Hour).Unix())
+	_, _, sig, input, alg, _, err := decodeJWTParts(jwt)
+	require.NoError(t, err)
+	require.NoError(t, verifyJWTSignature(alg, &key.PublicKey, []byte(input), sig))
+	other := testGenECKey(t)
+	assert.Error(t, verifyJWTSignature(alg, &other.PublicKey, []byte(input), sig))
+	assert.Error(t, verifyJWTSignature(jwtAlgES384, &key.PublicKey, []byte(input), sig))
+	assert.Error(t, verifyJWTSignature(jwtAlgRS256, &key.PublicKey, []byte(input), sig))
+	for _, bad := range [][]byte{sig[:63], append(sig, 0), make([]byte, 96)} {
+		assert.Error(t, verifyJWTSignature(alg, &key.PublicKey, []byte(input), bad))
+	}
 }
