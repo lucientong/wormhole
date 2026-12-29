@@ -516,15 +516,6 @@ func parseRSAJWK(k jwkKey) (*rsa.PublicKey, error) {
 }
 
 func parseECJWK(k jwkKey) (*ecdsa.PublicKey, error) {
-	xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
-	if err != nil {
-		return nil, fmt.Errorf("EC x: %w", err)
-	}
-	yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
-	if err != nil {
-		return nil, fmt.Errorf("EC y: %w", err)
-	}
-
 	var curve elliptic.Curve
 	switch k.Crv {
 	case "P-256":
@@ -537,11 +528,30 @@ func parseECJWK(k jwkKey) (*ecdsa.PublicKey, error) {
 		return nil, fmt.Errorf("unsupported curve: %s", k.Crv)
 	}
 
-	return &ecdsa.PublicKey{
-		Curve: curve,
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
-	}, nil
+	// SEC 1 uncompressed form is 0x04 followed by two fixed-width coordinates.
+	width := (curve.Params().BitSize + 7) / 8
+	point := make([]byte, 1+2*width)
+	point[0] = 4
+	if err := decodeECCoordinate(point[1:1+width], k.X); err != nil {
+		return nil, fmt.Errorf("EC x: %w", err)
+	}
+	if err := decodeECCoordinate(point[1+width:], k.Y); err != nil {
+		return nil, fmt.Errorf("EC y: %w", err)
+	}
+	return ecdsa.ParseUncompressedPublicKey(curve, point)
+}
+
+func decodeECCoordinate(dst []byte, encoded string) error {
+	if encoded == "" || len(encoded) > base64.RawURLEncoding.EncodedLen(len(dst)) {
+		return errors.New("invalid coordinate length")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != encoded {
+		return errors.New("invalid base64url coordinate")
+	}
+	// Older issuers may omit leading zeros. Right-align in the zeroed field.
+	copy(dst[len(dst)-len(raw):], raw)
+	return nil
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
