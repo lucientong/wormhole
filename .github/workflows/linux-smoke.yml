@@ -1,0 +1,42 @@
+name: Linux runtime smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'lucientong/wormhole' &&
+      github.repository_id == '1196790806' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/master' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify hosted VM and fetch the exact public master without credentials
+        shell: bash
+        env:
+          GH_HOSTED: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$GH_HOSTED" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$(cat /proc/1/comm)" = systemd
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git init --quiet .
+          git -c credential.helper= fetch --no-tags --depth=2 https://github.com/lucientong/wormhole.git refs/heads/master
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git switch --detach "$GITHUB_SHA"
+          # Only the merge of this isolated change onto the approved base.
+          test "$(git rev-parse HEAD^1)" = 641ca21cd4cbfff4f828fc7ca812d094a874e092
+          test "$(git rev-parse HEAD^2^{tree})" = "$(git rev-parse HEAD^{tree})"
+          git diff --quiet HEAD^1 HEAD -- . ':!.github/workflows/linux-smoke.yml' \
+            ':!scripts/linux-smoke/run.py' ':!scripts/linux-smoke/probe.py'
+      - name: Build locally and exercise Docker Compose and systemd
+        shell: bash
+        run: timeout --kill-after=45s 12m python3 -I scripts/linux-smoke/run.py
