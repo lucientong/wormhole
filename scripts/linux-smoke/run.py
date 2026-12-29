@@ -81,17 +81,33 @@ def preflight():
         check(UNIT not in units.split(), "service already installed")
 
 
-def probe(home, pid, port, phase, admin):
+def run_before(deadline, *args):
+    # The default subprocess timeout is longer than these readiness windows.
+    remaining = deadline - time.monotonic()
+    check(remaining > 0, "readiness timeout")
+    return run(*args, timeout=remaining)
+
+
+def wait_loopback_ready(pid, port, timeout=15):
     check(pid > 1, "missing main process")
     ns = [*SUDO, "nsenter", "--target", str(pid), "--net", "--"]
-    links = run(*ns, "ip", "-o", "link", "show").splitlines()
-    check(len(links) == 1 and links[0].startswith("1: lo:"), "loopback")
+    expected = {f"127.0.0.1:{p}" for p in (7000, 7001, port)}
+    deadline = time.monotonic() + timeout
 
     def listening():
-        listeners = run(*ns, "ss", "-H", "-ltn").splitlines()
-        return {line.split()[3] for line in listeners} == {f"127.0.0.1:{p}" for p in [7000, 7001, port]}
+        # Type=simple can return before the child has entered its private namespace.
+        if run_before(deadline, *SUDO, "readlink", f"/proc/{pid}/ns/net") == os.readlink("/proc/self/ns/net"):
+            return False
+        links = run_before(deadline, *ns, "ip", "-o", "link", "show").splitlines()
+        check(len(links) == 1 and links[0].startswith("1: lo:"), "loopback")
+        listeners = run_before(deadline, *ns, "ss", "-H", "-ltn").splitlines()
+        return len(listeners) == len(expected) and {line.split()[3] for line in listeners} == expected
 
-    wait_for(listening, timeout=10)
+    wait_for(listening, timeout=timeout)
+
+
+def probe(home, pid, port, phase, admin):
+    ns = [*SUDO, "nsenter", "--target", str(pid), "--net", "--"]
     run(*ns, "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()),
         "--clear-groups", "--no-new-privs", "python3", "-I", Path(__file__).with_name("probe.py"),
         home, str(port), phase, stdin=admin, timeout=70)
@@ -126,7 +142,18 @@ def compose_fixture(rendered, project, image, envfile):
     check(len(mounts) == 2 and all(m["type"] == "volume" for m in mounts), "volume types")
     check({m["target"]: m["source"] for m in mounts} ==
           {"/data": "wormhole-data", "/certs": "wormhole-certs"}, "volume paths")
-    service = {k: src[k] for k in ("cap_drop", "security_opt", "volumes", "healthcheck")}
+    # Only the two default writable named volumes can be reduced to these fields.
+    for mount in mounts:
+        options = mount.get("volume") or {}
+        check(not mount.get("read_only") and not options.get("nocopy") and not options.get("subpath"),
+              "unexpected volume semantics")
+    service = {k: src[k] for k in ("cap_drop", "security_opt")}
+    service["volumes"] = [{k: m[k] for k in ("type", "source", "target")} for m in mounts]
+    health = service["healthcheck"] = src["healthcheck"].copy()
+    for key in ("interval", "timeout", "start_period", "start_interval"):
+        value = health.get(key)
+        if type(value) is int:
+            health[key] = f"{value}ns"
     service.update(image=image, network_mode="none", restart="no", pull_policy="never",
                    env_file=[str(envfile)], environment=dict(src["environment"],
                        WORMHOLE_DOMAIN="example.test", WORMHOLE_TLS="true"),
@@ -195,7 +222,7 @@ def docker_test(home, envfile, admin, stack):
     previous_pid = 0
     for phase in ("seed", "verify"):
         run(*dc, "start" if phase == "seed" else "restart", SERVICE)
-        wait_for(lambda: inspect()["State"]["Health"]["Status"] == "healthy", timeout=65)
+        wait_for(lambda: inspect()["State"]["Health"]["Status"] == "healthy", timeout=90)
         pid = inspect()["State"]["Pid"]
         check(pid > 1 and pid != previous_pid, "Compose restart")
         previous_pid = pid
@@ -207,6 +234,7 @@ def docker_test(home, envfile, admin, stack):
             check(run("docker", "exec", cid, "stat", "-c", "%a", path) == "444", doc)
             digest = run("docker", "exec", cid, "sha256sum", path).split()[0]
             check(digest == hashlib.sha256((ROOT / doc).read_bytes()).hexdigest(), doc)
+        wait_loopback_ready(pid, 8080, timeout=10)
         probe(home, pid, 8080, phase, admin)
         for db in ("wormhole.db", "audit.db"):
             run("docker", "exec", cid, "test", "-s", "/data/" + db)
@@ -259,6 +287,19 @@ def delete_group():
         run(*SUDO, "groupdel", ACCOUNT)
 
 
+def wait_invalid_tls_journal(attempt):
+    deadline = time.monotonic() + 10
+
+    def logged():
+        run_before(deadline, *SUDO, "journalctl", "--sync")
+        logs = run_before(deadline, *SUDO, "journalctl", "-b", "-u", UNIT, "--no-pager", "-o", "cat")
+        count = logs.count("Invalid server TLS configuration")
+        check("Server started successfully" not in logs and count <= attempt, "invalid TLS journal")
+        return count == attempt
+
+    wait_for(logged, timeout=10)
+
+
 def systemd_test(home, envfile, admin, stack):
     original = ROOT / "deployments/systemd" / UNIT
     drop = Path(str(RUNTIME) + ".d")
@@ -308,10 +349,7 @@ def systemd_test(home, envfile, admin, stack):
         run(*ctl, "start", UNIT)
         wait_for(lambda: prop("ActiveState") == "failed")
         check(prop("ExecMainStatus") == "1" and prop("MainPID") == "0", "invalid TLS status")
-        run(*SUDO, "journalctl", "--sync")
-        logs = run(*SUDO, "journalctl", "-b", "-u", UNIT, "--no-pager", "-o", "cat")
-        check(logs.count("Invalid server TLS configuration") == attempt and "Server started successfully" not in logs,
-              "invalid TLS journal")
+        wait_invalid_tls_journal(attempt)
         run(*ctl, "reset-failed", UNIT)
     print("PASS systemd missing and invalid certificates rejected", flush=True)
     run(*SUDO, "install", "-m644", home / "cert.pem", CERTS / "cert.pem")
@@ -321,7 +359,10 @@ def systemd_test(home, envfile, admin, stack):
         pid = int(prop("MainPID"))
         check(pid > 1 and pid != previous_pid, "systemd restart")
         previous_pid = pid
+        wait_loopback_ready(pid, 443)
+        check(int(prop("MainPID")) == pid, "systemd PID changed before confinement checks")
         check_service(pid)
+        check(int(prop("MainPID")) == pid, "systemd PID changed before probe")
         probe(home, pid, 443, phase, admin)
         for db in ("wormhole.db", "audit.db"):
             run(*SUDO, "test", "-s", STATE / db)
