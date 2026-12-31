@@ -56,3 +56,16 @@ func TestVisitorRegistration(t *testing.T) {
 	got.RegisterRequest.Protocol = proto.ProtocolTCP
 	require.False(t, validVisitorRegistration(cfg, got.Type, got.RegisterRequest))
 }
+
+func TestVisitorRouteAfterDelete(t *testing.T) {
+	s := newTestServer()
+	s.config.Domain = "example.test"
+	router := NewRouter(s.config.Domain)
+	h := newProxyService(router, s.registry, s.config, s.metrics, &s.stats, s.serverCtx)
+	session := &ClientSession{strictRoutes: true, Subdomain: "closed", Tunnels: []*TunnelInfo{{ID: "still-open", Subdomain: "other"}}}
+	require.NoError(t, router.RegisterSubdomain("closed", session))
+	require.Equal(t, "still-open", h.resolveTunnelID(session, "other.example.test", "/"))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(legacyRecorder{rr}, httptest.NewRequest(http.MethodGet, "http://closed.example.test/", nil))
+	require.Equal(t, http.StatusNotFound, rr.Code)
+}

@@ -64,6 +64,18 @@ func (r *relayClient) protect(msg *proto.ControlMessage, d TunnelDef) error {
 	return nil
 }
 
+func conflictsWithVisitor(def TunnelDef, active []TunnelDef) bool {
+	for _, old := range active {
+		if old.VisitorEnv != "" && def.VisitorEnv == "" && (old.Name == def.Name || old.LocalPort == def.LocalPort ||
+			(old.Subdomain != "" && strings.EqualFold(old.Subdomain, def.Subdomain)) ||
+			(old.Hostname != "" && strings.EqualFold(old.Hostname, def.Hostname)) ||
+			(old.PathPrefix != "" && old.PathPrefix == def.PathPrefix)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *relayClient) checkReload(defs []TunnelDef) error {
 	for _, d := range defs {
 		if d.VisitorEnv != "" {
@@ -72,10 +84,8 @@ func (r *relayClient) checkReload(defs []TunnelDef) error {
 			}
 			continue
 		}
-		for _, old := range r.config.Tunnels {
-			if old.VisitorEnv != "" && (old.Name == d.Name || old.LocalPort == d.LocalPort) {
-				return errors.New("reload cannot remove visitor protection")
-			}
+		if conflictsWithVisitor(d, r.config.Tunnels) || conflictsWithVisitor(d, defs) {
+			return errors.New("reload cannot remove visitor protection")
 		}
 	}
 	return nil

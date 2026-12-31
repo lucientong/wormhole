@@ -93,6 +93,7 @@ type relayClient struct {
 	// reach us) — wired by Client to P2PSession.HandleNotification.
 	onNotification func(ctx context.Context, relay RelayChannel, resp *proto.P2POfferResponse, candidates []string)
 
+	strictRoutes       bool       // retain exact route selection across reconnects after visitor use
 	changeMu           sync.Mutex // serialize registration, reload and Control mutations
 	mu                 sync.Mutex
 	conn               net.Conn
@@ -734,6 +735,9 @@ func (r *relayClient) registerOneTunnel(ctx context.Context, def TunnelDef) (*Ac
 		if err := r.protect(req, def); err != nil {
 			return nil, err
 		}
+		r.strictRoutes = true
+	} else if r.strictRoutes {
+		req.RegisterRequest.Capabilities = append(req.RegisterRequest.Capabilities, proto.ExplicitRoutes)
 	}
 	msg, err := r.doControlRPC(ctx, defaultControlRPCTimeout, req)
 	if err != nil {
@@ -934,10 +938,8 @@ func (r *relayClient) ReloadTunnels(ctx context.Context, newDefs []TunnelDef) {
 func (r *relayClient) CreateTunnel(ctx context.Context, def TunnelDef) (*ActiveTunnel, error) {
 	r.changeMu.Lock()
 	defer r.changeMu.Unlock()
-	for _, old := range r.config.Tunnels {
-		if old.VisitorEnv != "" && def.VisitorEnv == "" && (old.Name == def.Name || old.LocalPort == def.LocalPort) {
-			return nil, errors.New("cannot republish protected tunnel")
-		}
+	if conflictsWithVisitor(def, r.config.Tunnels) {
+		return nil, errors.New("cannot republish protected tunnel")
 	}
 	r.activeTunnelsMu.RLock()
 	_, exists := r.activeTunnels[def.Name]

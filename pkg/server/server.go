@@ -119,11 +119,14 @@ type ClientSession struct {
 	Subdomain string
 	Mux       *tunnel.Mux
 	Tunnels   []*TunnelInfo
-	CreatedAt time.Time
-	LastSeen  time.Time
-	BytesIn   uint64
-	BytesOut  uint64
-	Requests  uint64
+	// Remains set after deleting a protected tunnel. A still-owned session
+	// subdomain must never fall through to a different public tunnel.
+	strictRoutes bool
+	CreatedAt    time.Time
+	LastSeen     time.Time
+	BytesIn      uint64
+	BytesOut     uint64
+	Requests     uint64
 
 	// Authentication info.
 	TeamName string
@@ -1336,6 +1339,11 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 		publicURL = fmt.Sprintf("%s://%s", scheme, req.Hostname)
 	}
 
+	if req.VisitorDigest != nil || slices.Contains(req.Capabilities, proto.ExplicitRoutes) {
+		client.mu.Lock()
+		client.strictRoutes = true
+		client.mu.Unlock()
+	}
 	// Register this tunnel's routing keys — subdomain (if it differs from
 	// the connection's default, which is already routed at auth time),
 	// custom hostname, and path prefix — in both the local Router and, if

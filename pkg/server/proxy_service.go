@@ -712,6 +712,9 @@ func (ps *proxyService) resolveTunnelID(client *ClientSession, host, path string
 		client.mu.Unlock()
 		return ""
 	case 1:
+		if client.strictRoutes {
+			break
+		}
 		id := client.Tunnels[0].ID
 		client.mu.Unlock()
 		return id

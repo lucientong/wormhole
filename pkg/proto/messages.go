@@ -23,8 +23,9 @@ const HTTPStreamReuse = "http-stream-reuse"
 
 // Registration capabilities are independent of authentication and stream pooling.
 const (
-	HTTPStreaming = "http-body-streaming"
-	VerifiedHTTPS = "verified-local-https"
+	ExplicitRoutes = "explicit-routes"
+	HTTPStreaming  = "http-body-streaming"
+	VerifiedHTTPS  = "verified-local-https"
 )
 
 // Protocol represents the tunnel protocol type.
