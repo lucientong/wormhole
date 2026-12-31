@@ -249,12 +249,13 @@ func (c *ClientSession) remoteAddr() string {
 
 // TunnelInfo contains information about a tunnel.
 type TunnelInfo struct {
-	ID        string
-	LocalPort uint32
-	Protocol  proto.Protocol
-	PublicURL string
-	TCPPort   uint32
-	CreatedAt time.Time
+	streamingHTTP bool
+	ID            string
+	LocalPort     uint32
+	Protocol      proto.Protocol
+	PublicURL     string
+	TCPPort       uint32
+	CreatedAt     time.Time
 
 	// Routing metadata, used to disambiguate which tunnel a given HTTP
 	// request targets when a client has registered multiple tunnels
@@ -1268,6 +1269,11 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 		return
 	}
 
+	if req.Protocol == proto.ProtocolHTTPS && !slices.Contains(req.Capabilities, proto.VerifiedHTTPS) {
+		writeRegisterError(stream, "upgrade the tunnel client for verified local HTTPS and WSS")
+		return
+	}
+
 	// Check per-client tunnel limit.
 	if s.config.MaxTunnelsPerClient > 0 {
 		client.mu.Lock()
@@ -1355,15 +1361,16 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 	}
 
 	tunnelInfo := &TunnelInfo{
-		ID:         tunnelID,
-		LocalPort:  req.LocalPort,
-		Protocol:   req.Protocol,
-		PublicURL:  publicURL,
-		TCPPort:    tcpPort,
-		CreatedAt:  time.Now(),
-		Subdomain:  subdomain,
-		Hostname:   req.Hostname,
-		PathPrefix: req.PathPrefix,
+		streamingHTTP: slices.Contains(req.Capabilities, proto.HTTPStreaming),
+		ID:            tunnelID,
+		LocalPort:     req.LocalPort,
+		Protocol:      req.Protocol,
+		PublicURL:     publicURL,
+		TCPPort:       tcpPort,
+		CreatedAt:     time.Now(),
+		Subdomain:     subdomain,
+		Hostname:      req.Hostname,
+		PathPrefix:    req.PathPrefix,
 	}
 
 	client.mu.Lock()

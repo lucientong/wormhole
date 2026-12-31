@@ -345,7 +345,11 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Str("path", r.URL.Path).
 			Str("method", r.Method).
 			Msg("Forward HTTP failed")
-		http.Error(w, "Tunnel error", http.StatusBadGateway)
+		if errors.Is(fwdErr, errLegacyHTTP) {
+			http.Error(w, errLegacyHTTP.Error(), http.StatusBadGateway)
+		} else {
+			http.Error(w, "Tunnel error", http.StatusBadGateway)
+		}
 	}
 
 	ps.recordHTTPResult(client, start, fwdErr)
@@ -381,12 +385,44 @@ func retryablePooledRequest(r *http.Request) bool {
 	}
 }
 
+// v0.8.1 rebuilds both bodies from the inspector prefix, including its
+// extra truncation byte. Reject ambiguous sizes before forwarding a request
+// or committing response headers. Never retry a potentially applied upload.
+const legacyBodyLimit = 256 << 10
+
+var errLegacyHTTP = errors.New("upgrade the tunnel client for large or streaming HTTP bodies and WebSocket upgrades")
+
+func (c *ClientSession) supportsStreaming(tunnelID string) bool {
+	// Pre-capability clients with HTTP reuse already stream complete bodies.
+	if c.httpReuse {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range c.Tunnels {
+		if t.ID == tunnelID {
+			return t.streamingHTTP
+		}
+	}
+	return false
+}
+
+func legacyUnsafeSize(size int64) bool { return size < 0 || size > legacyBodyLimit }
+
+func unsafeLegacyResponse(resp *http.Response) bool {
+	return resp.Body != http.NoBody && legacyUnsafeSize(resp.ContentLength)
+}
+
 // forwardHTTP forwards an HTTP request through the tunnel to the client,
 // reusing persistent HTTP/1.1 keep-alive streams from client's pool whenever
 // the client opts in with X-Wormhole-Stream-Keepalive: 1.
 func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter, r *http.Request, start time.Time) error {
 	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
 
+	legacy := !client.supportsStreaming(tunnelID)
+	if legacy && legacyUnsafeSize(r.ContentLength) {
+		return errLegacyHTTP
+	}
 	outReq := *r
 	outReq.Close = false
 	outReq.Header = cloneAndCleanRequestHeaders(r)
@@ -396,6 +432,12 @@ func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter
 		return err
 	}
 
+	if legacy && unsafeLegacyResponse(resp) {
+		_ = psStream.stream.Close()
+		_ = resp.Body.Close()
+		closePooledHTTPStream(psStream)
+		return errLegacyHTTP
+	}
 	streamReusable := client.httpReuse && resp.Header.Get(headerStreamKeepalive) == "1"
 	resp.Header.Del(headerStreamKeepalive)
 
@@ -406,29 +448,21 @@ func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter
 	w.Header().Set("X-Wormhole-Tunnel", client.Subdomain)
 	w.Header().Set("X-Wormhole-Duration", time.Since(start).String())
 
-	// Write status code and body.
-	w.WriteHeader(resp.StatusCode)
-
-	var (
-		written int64
-		copyErr error
-	)
-	flusher, canFlush := w.(http.Flusher)
-	isStreaming := resp.ContentLength == -1 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
-	if isStreaming && canFlush {
-		written, copyErr = copyAndFlush(w, resp.Body, flusher)
-	} else {
-		written, copyErr = copyWithPooledBuffer(w, resp.Body)
-	}
+	written, copyErr := copyHTTPResponse(w, resp)
 	if copyErr != nil {
 		log.Debug().Err(copyErr).Str("host", r.Host).Msg("Copy response body to client failed")
+		_ = psStream.stream.Close()
+	}
+	closeErr := resp.Body.Close()
+	ps.recordHTTPBytes(client, written, r.ContentLength)
+	if copyErr != nil {
+		closePooledHTTPStream(psStream)
+		ps.recordHTTPResult(client, start, copyErr)
+		// After headers are sent, abort rather than completing a partial chunked response.
+		panic(http.ErrAbortHandler)
 	}
 
-	closeErr := resp.Body.Close()
-
-	ps.recordHTTPBytes(client, written, r.ContentLength)
-
-	if streamReusable && copyErr == nil && closeErr == nil && !resp.Close &&
+	if streamReusable && closeErr == nil && !resp.Close &&
 		resp.StatusCode != http.StatusSwitchingProtocols && !psStream.stream.IsClosed() {
 		psStream.idleSince = time.Now()
 		if !client.putHTTPStream(tunnelID, psStream) {
@@ -439,6 +473,18 @@ func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter
 	}
 
 	return nil
+}
+
+func copyHTTPResponse(w http.ResponseWriter, resp *http.Response) (int64, error) {
+	// Write status code and body.
+	w.WriteHeader(resp.StatusCode)
+
+	flusher, canFlush := w.(http.Flusher)
+	isStreaming := resp.ContentLength == -1 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if isStreaming && canFlush {
+		return copyAndFlush(w, resp.Body, flusher)
+	}
+	return copyWithPooledBuffer(w, resp.Body)
 }
 
 func (ps *proxyService) recordHTTPBytes(client *ClientSession, written, contentLength int64) {
@@ -509,6 +555,11 @@ func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWr
 		return errors.New("websocket hijack not supported")
 	}
 
+	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
+	if !client.supportsStreaming(tunnelID) {
+		http.Error(w, errLegacyHTTP.Error(), http.StatusBadGateway)
+		return errLegacyHTTP
+	}
 	clientConn, buf, err := hijacker.Hijack()
 	if err != nil {
 		log.Error().Err(err).Msg("Hijack failed")
@@ -525,7 +576,7 @@ func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWr
 	defer stream.Close()
 
 	// Send stream request.
-	if sendErr := ps.sendStreamRequest(stream, client, r); sendErr != nil {
+	if sendErr := ps.sendStreamRequestTo(stream, tunnelID, r); sendErr != nil {
 		log.Error().Err(sendErr).Msg("Send stream request for WebSocket failed")
 		return sendErr
 	}

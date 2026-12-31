@@ -272,9 +272,14 @@ wormhole server -c server.yml
 | `--tls` | 启用 TLS 连接 | false |
 | `--tls-insecure` | 跳过 TLS 证书验证（仅开发环境） | false |
 | `--tls-ca` | 自定义 CA 证书路径 | 无 |
-| `--protocol` / `-P` | 隧道协议：http、https、tcp、ws、grpc（udp 会被拒绝——服务端尚未实现 UDP 数据面） | `http` |
+| `--local-ca` | 本地 HTTPS/WSS 上游使用的 PEM 根证书 | 系统根证书 |
+| `--protocol` / `-P` | 隧道协议：http、https、tcp、ws、wss、grpc（udp 会被拒绝——服务端尚未实现 UDP 数据面） | `http` |
 | `--hostname` | 自定义域名路由 | 无 |
 | `--path-prefix` | 路径前缀路由 | 无 |
+
+本地服务只接受 TLS 时，可运行 `wormhole client --local 8443 --local-host localhost --protocol https --local-ca dev-ca.pem`。`https` 与 `wss` 都会按本地主机名校验证书，并支持 WebSocket 升级。明文服务使用 `http` 或 `ws`。连接中继的 `--tls` 系列参数独立生效，即使指定 `--tls-insecure` 也不会关闭本地证书验证。公网 URL 由服务端决定。
+
+请先升级客户端。v0.8.1 客户端可能静默截断上传和下载。新服务端会拒绝这类客户端的 HTTPS 注册、WebSocket 升级，以及长度未知或超过 256 KiB 的正文。若因响应过大收到 502，本地服务可能已经处理请求，重试写入前请核对结果。Inspector 仅允许向原本地目标回放正文完整的请求。
 
 ### `wormhole connect` 选项
 

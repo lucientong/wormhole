@@ -289,11 +289,16 @@ Only fields present in the file override the defaults — anything omitted keeps
 | `--tls` | Enable TLS for server connection | false |
 | `--tls-insecure` | Skip TLS certificate verification (dev only) | false |
 | `--tls-ca` | Path to custom CA certificate for TLS verification | None |
-| `--protocol` / `-P` | Tunnel protocol: http, https, tcp, ws, grpc (udp is rejected — the server has no UDP dataplane yet) | `http` |
+| `--local-ca` | PEM trust roots for HTTPS/WSS upstreams | System roots |
+| `--protocol` / `-P` | Tunnel protocol: http, https, tcp, ws, wss, grpc (udp is rejected — the server has no UDP dataplane yet) | `http` |
 | `--hostname` | Custom hostname for routing | None |
 | `--path-prefix` | Path-based routing prefix | None |
 | `--config` | Path to YAML tunnel config file (multi-tunnel mode) | None |
 | `--ctrl-port` | Local control API port for `wormhole tunnels list` | 0 (disabled) |
+
+For a TLS-only local service, run `wormhole client --local 8443 --local-host localhost --protocol https --local-ca dev-ca.pem`. Both `https` and `wss` verify the certificate against the local host and support WebSocket upgrades. Use `http` or `ws` for plaintext. The relay connection uses separate `--tls` flags. Even `--tls-insecure` leaves local verification enabled. The server controls the public URL.
+
+Upgrade clients first. With a v0.8.1 client, the new server rejects HTTPS registration, WebSocket upgrades, and bodies over 256 KiB or of unknown length. These clients can silently truncate uploads and downloads. A 502 on a response can occur after the service has processed the request. Check the result before retrying a write. Inspector replay requires a complete request body and the original local target.
 
 ### `wormhole connect` Options
 

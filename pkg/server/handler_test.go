@@ -554,6 +554,7 @@ func TestHTTPHandler_HandleWebSocket(t *testing.T) {
 
 	session := &ClientSession{
 		ID:        "ws-session",
+		httpReuse: true,
 		Subdomain: "wsapp",
 		Mux:       serverMux,
 		CreatedAt: time.Now(),
