@@ -38,6 +38,9 @@ type TunnelDef struct {
 
 // Config holds the client configuration.
 type Config struct {
+	// OnReady replaces human-readable startup banners after each registration cycle.
+	OnReady func([]TunnelInfo) `json:"-"`
+
 	// ServerAddr is the server address to connect to.
 	ServerAddr string
 

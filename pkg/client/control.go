@@ -47,7 +47,7 @@ func (c *Client) StartControlServer(ctrlHost string, ctrlPort int) error {
 
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      mux,
+		Handler:      localAPI(ctrlHost, ctrlPort, mux),
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
 	}
@@ -86,14 +86,17 @@ func (c *Client) handleCtrlTunnels(w http.ResponseWriter, r *http.Request) {
 
 // handleCtrlListTunnels returns the list of active tunnels as JSON.
 func (c *Client) handleCtrlListTunnels(w http.ResponseWriter, _ *http.Request) {
-	tunnels := c.ListActiveTunnels()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(tunnelInfos(c.ListActiveTunnels()))
+}
+
+func tunnelInfos(tunnels []ActiveTunnel) []TunnelInfo {
 	infos := make([]TunnelInfo, 0, len(tunnels))
 	for _, at := range tunnels {
 		infos = append(infos, activeTunnelToInfo(&at))
 	}
 
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(infos)
+	return infos
 }
 
 // createTunnelRequest is the JSON body accepted by POST /tunnels,
@@ -195,4 +198,21 @@ func activeTunnelToInfo(at *ActiveTunnel) TunnelInfo {
 		Protocol:  at.Def.Protocol,
 		TCPPort:   at.TCPPort,
 	}
+}
+
+// Reject cross-origin browser requests and DNS rebinding on loopback APIs.
+// Keep explicitly configured non-loopback legacy listeners unchanged.
+func localAPI(host string, port int, next http.Handler) http.Handler {
+	if host != "localhost" && !net.ParseIP(host).IsLoopback() {
+		return next
+	}
+	addr := net.JoinHostPort(host, fmt.Sprint(port))
+	local := net.JoinHostPort("localhost", fmt.Sprint(port))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != addr && r.Host != local || len(r.Header.Values("Origin")) > 0 && (len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != "http://"+r.Host) {
+			http.Error(w, "invalid local host or origin", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

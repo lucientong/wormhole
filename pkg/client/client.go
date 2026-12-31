@@ -963,7 +963,7 @@ func (c *Client) StartInspector(port int) error {
 
 	server := &http.Server{
 		Addr:         addr,
-		Handler:      handler,
+		Handler:      localAPI(host, port, handler),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 0, // Disable for WebSocket long-lived connections.
 		IdleTimeout:  60 * time.Second,
@@ -980,7 +980,9 @@ func (c *Client) StartInspector(port int) error {
 		}
 	}()
 
-	fmt.Printf("  Inspector: http://%s\n", addr)
+	if c.config.OnReady == nil {
+		fmt.Printf("  Inspector: http://%s\n", addr)
+	}
 	return nil
 }
 

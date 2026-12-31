@@ -239,3 +239,23 @@ func freeTCPPort(t *testing.T) int {
 	ln.Close()
 	return port
 }
+
+func TestLocalAPIOrigin(t *testing.T) {
+	handler := localAPI(defaultLocalHost, 4040, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, tc := range []struct {
+		host, origin string
+		status       int
+	}{
+		{"localhost:4040", "http://localhost:4040", 204}, {"127.0.0.1:4040", "", 204},
+		{"localhost:4040", "https://localhost:4040", 403}, {"localhost:4040", "http://localhost:8080", 403},
+		{"other.invalid:4040", "", 403}, {"127.0.0.1:4040", "null", 403},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://"+tc.host+"/tunnels", nil)
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code)
+	}
+}

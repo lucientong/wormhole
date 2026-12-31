@@ -205,6 +205,9 @@ func (r *relayClient) Run(ctx context.Context) error {
 			continue
 		}
 
+		if r.config.OnReady != nil {
+			r.config.OnReady(tunnelInfos(r.ListActiveTunnels()))
+		}
 		connectedAt := time.Now()
 		r.handleConnection(ctx)
 
@@ -631,7 +634,9 @@ func (r *relayClient) registerTunnel(ctx context.Context) error {
 		Str("public_url", resp.PublicURL).
 		Msg("Tunnel registered")
 
-	r.printTunnelBanner(ctx, p, resp.PublicURL)
+	if r.config.OnReady == nil {
+		r.printTunnelBanner(ctx, p, resp.PublicURL)
+	}
 	return nil
 }
 
@@ -710,7 +715,9 @@ func (r *relayClient) registerAllTunnels(ctx context.Context) error {
 		return fmt.Errorf("all tunnel registrations failed")
 	}
 
-	r.printMultiTunnelBanner(ctx)
+	if r.config.OnReady == nil {
+		r.printMultiTunnelBanner(ctx)
+	}
 	return nil
 }
 

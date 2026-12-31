@@ -23,7 +23,7 @@ var (
 	tunnelsListJSON bool
 )
 
-var ctrlHTTPClient = &http.Client{Timeout: 10 * time.Second}
+var ctrlHTTPClient = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 // Flags for `wormhole tunnels create`.
 var (
@@ -60,7 +60,7 @@ Examples:
 
 // tunnelsListCmd lists active tunnels.
 var tunnelsListCmd = &cobra.Command{
-	Use:   "list",
+	Use:   listOperation,
 	Short: "List active tunnels on a running client",
 	RunE:  runTunnelsListE,
 }
@@ -93,10 +93,10 @@ var tunnelsDeleteCmd = &cobra.Command{
 func init() {
 	tunnelsCmd.PersistentFlags().IntVar(&tunnelsCtrlPort, "ctrl-port", 7010, "Control server port of the running client")
 
-	tunnelsListCmd.Flags().BoolVar(&tunnelsListJSON, "json", false, "Output tunnels as JSON")
+	tunnelsCmd.PersistentFlags().BoolVar(&tunnelsListJSON, "json", false, "Output results as JSON")
 
 	tunnelsCreateCmd.Flags().IntVarP(&tunnelsCreateLocalPort, "local", "l", 0, "Local port to expose (required)")
-	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateLocalHost, "local-host", "127.0.0.1", "Local host to forward to")
+	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateLocalHost, "local-host", localIPv4, "Local host to forward to")
 	tunnelsCreateCmd.Flags().StringVarP(&tunnelsCreateProtocol, "protocol", "P", "http", "Tunnel protocol: http, https, tcp, ws, wss, grpc")
 	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateSubdomain, "subdomain", "", "Request a specific subdomain")
 	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateHostname, "hostname", "", "Custom hostname for routing")
@@ -108,7 +108,14 @@ func init() {
 // ctrlRequestE sends an HTTP request to the running client's control server
 // with a bounded timeout and returns the response status, body, or an error.
 func ctrlRequestE(method, path string, body io.Reader) (int, []byte, error) {
-	u := fmt.Sprintf("http://127.0.0.1:%d%s", tunnelsCtrlPort, path)
+	return localRequest(tunnelsCtrlPort, method, path, body)
+}
+
+func localRequest(port int, method, path string, body io.Reader) (int, []byte, error) {
+	if port < 1 || port > 65535 {
+		return 0, nil, fmt.Errorf("invalid local API port %d", port)
+	}
+	u := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
 
 	req, err := http.NewRequestWithContext(context.Background(), method, u, body)
 	if err != nil {
@@ -120,11 +127,15 @@ func ctrlRequestE(method, path string, body io.Reader) (int, []byte, error) {
 
 	resp, err := ctrlHTTPClient.Do(req) // #nosec G107 -- loopback only
 	if err != nil {
-		return 0, nil, fmt.Errorf("connect to client control server on port %d (is the client running with --ctrl-port?): %w", tunnelsCtrlPort, err)
+		return 0, nil, fmt.Errorf("connect to local API on port %d: %w", port, err)
 	}
 
-	respBody, readErr := io.ReadAll(resp.Body)
+	const limit = 8 << 20
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	_ = resp.Body.Close()
+	if len(respBody) > limit {
+		return 0, nil, fmt.Errorf("local API response exceeds 8 MiB")
+	}
 	if readErr != nil {
 		return 0, nil, fmt.Errorf("read response: %w", readErr)
 	}
@@ -215,6 +226,9 @@ func runTunnelsCreateE(_ *cobra.Command, args []string) error {
 	if err := json.Unmarshal(body, &info); err != nil {
 		return fmt.Errorf("parse response: %w", err)
 	}
+	if tunnelsListJSON {
+		return json.NewEncoder(os.Stdout).Encode(info)
+	}
 	fmt.Printf("Tunnel %q created: %s → %s:%d\n", info.Name, info.PublicURL, info.LocalHost, info.LocalPort)
 	return nil
 }
@@ -233,6 +247,9 @@ func runTunnelsDeleteE(_ *cobra.Command, args []string) error {
 	}
 	if status != http.StatusNoContent {
 		return fmt.Errorf("failed to delete tunnel (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+	}
+	if tunnelsListJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"deleted": name})
 	}
 	fmt.Printf("Tunnel %q deleted.\n", name)
 	return nil
