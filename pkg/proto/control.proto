@@ -59,6 +59,9 @@ message RegisterRequest {
   
   // Path prefix for HTTP routing (optional).
   string path_prefix = 5;
+
+  // Per-tunnel forwarding capabilities, including sessions without an auth RPC.
+  repeated string capabilities = 6;
 }
 
 // RegisterResponse is sent by server after tunnel registration.

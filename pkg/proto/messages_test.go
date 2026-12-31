@@ -707,3 +707,17 @@ func TestProtocolConstants(t *testing.T) {
 		seen[p] = true
 	}
 }
+
+func TestRegistrationCapabilities(t *testing.T) {
+	req := NewRegisterRequest(8443, ProtocolHTTPS, "shop", "", "")
+	for _, caps := range [][]string{nil, {HTTPStreaming, VerifiedHTTPS}} {
+		req.RegisterRequest.Capabilities = caps
+		for _, encode := range []func() ([]byte, error){req.Encode, req.EncodeJSON} {
+			raw, err := encode()
+			require.NoError(t, err)
+			got, err := DecodeControlMessage(raw)
+			require.NoError(t, err)
+			require.Equal(t, req.RegisterRequest, got.RegisterRequest)
+		}
+	}
+}

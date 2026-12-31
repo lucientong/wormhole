@@ -21,6 +21,12 @@ import (
 // response marker and can exchange multiple requests on one tunnel stream.
 const HTTPStreamReuse = "http-stream-reuse"
 
+// Registration capabilities are independent of authentication and stream pooling.
+const (
+	HTTPStreaming = "http-body-streaming"
+	VerifiedHTTPS = "verified-local-https"
+)
+
 // Protocol represents the tunnel protocol type.
 type Protocol int32
 
@@ -101,11 +107,12 @@ type AuthResponse struct {
 
 // RegisterRequest is sent by client to register a tunnel.
 type RegisterRequest struct {
-	LocalPort  uint32   `json:"local_port"`
-	Protocol   Protocol `json:"protocol"`
-	Subdomain  string   `json:"subdomain,omitempty"`
-	Hostname   string   `json:"hostname,omitempty"`
-	PathPrefix string   `json:"path_prefix,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	LocalPort    uint32   `json:"local_port"`
+	Protocol     Protocol `json:"protocol"`
+	Subdomain    string   `json:"subdomain,omitempty"`
+	Hostname     string   `json:"hostname,omitempty"`
+	PathPrefix   string   `json:"path_prefix,omitempty"`
 }
 
 // RegisterResponse is sent by server after tunnel registration.
@@ -594,11 +601,12 @@ func authResponseToProto(a *AuthResponse) *pb.AuthResponse {
 
 func registerRequestToProto(r *RegisterRequest) *pb.RegisterRequest {
 	return &pb.RegisterRequest{
-		LocalPort:  r.LocalPort,
-		Protocol:   pb.Protocol(r.Protocol),
-		Subdomain:  r.Subdomain,
-		Hostname:   r.Hostname,
-		PathPrefix: r.PathPrefix,
+		LocalPort:    r.LocalPort,
+		Protocol:     pb.Protocol(r.Protocol),
+		Subdomain:    r.Subdomain,
+		Hostname:     r.Hostname,
+		PathPrefix:   r.PathPrefix,
+		Capabilities: r.Capabilities,
 	}
 }
 
@@ -757,11 +765,12 @@ func registerRequestFromProto(r *pb.RegisterRequest) *RegisterRequest {
 		return nil
 	}
 	return &RegisterRequest{
-		LocalPort:  r.LocalPort,
-		Protocol:   Protocol(r.Protocol),
-		Subdomain:  r.Subdomain,
-		Hostname:   r.Hostname,
-		PathPrefix: r.PathPrefix,
+		LocalPort:    r.LocalPort,
+		Protocol:     Protocol(r.Protocol),
+		Subdomain:    r.Subdomain,
+		Hostname:     r.Hostname,
+		PathPrefix:   r.PathPrefix,
+		Capabilities: r.Capabilities,
 	}
 }
 
