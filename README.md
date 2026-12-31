@@ -1,8 +1,8 @@
 # 🕳️ Wormhole
 
-**Zero-config tunnel tool to expose local services to the internet.**
+**HTTP tunnels and request inspection for local development and webhook debugging.**
 
-Wormhole folds network space like a wormhole, allowing developers to expose local services to the internet with a single command.
+Run your own relay. The client defaults to `localhost:7000`. Public access requires a reachable relay and routing.
 
 [![CI](https://github.com/lucientong/wormhole/actions/workflows/ci.yml/badge.svg)](https://github.com/lucientong/wormhole/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/lucientong/wormhole)](https://goreportcard.com/report/github.com/lucientong/wormhole)
@@ -18,84 +18,58 @@ Wormhole folds network space like a wormhole, allowing developers to expose loca
 
 ## Features
 
-- 🚀 **Zero Config** — Just one command to expose your local service
+- **Visitor access** — optional per-tunnel credentials for HTTP and WebSocket requests
 - 🔒 **Secure** — TLS encryption with Let's Encrypt auto-certificates
 - 🌐 **HTTP/HTTPS** — Full HTTP support with Host-based routing
 - 🔌 **TCP Tunnels** — Support for any TCP protocol (gRPC, WebSocket, etc.)
 - 📊 **Inspector** — Built-in traffic inspection UI with real-time WebSocket streaming
 - 🤝 **P2P** — NAT traversal and direct peer-to-peer connections with end-to-end encryption (X25519 + AES-256-GCM); `wormhole connect` lets two clients exchange real traffic fully server-relay-free
 - 🔑 **Auth & RBAC** — HMAC-SHA256 team tokens with role-based access control
-- 🪪 **SSO / OIDC** — OAuth2 Device Code Flow + OIDC JWT validation; `wormhole login` for CLI-based SSO
 - 📋 **Audit Logs** — Structured audit event log with SQLite persistence and CSV/JSON export API
 - 📁 **Declarative Config** — YAML config file (client and server), multi-tunnel, SIGHUP hot-reload, `wormhole tunnels list/create/delete`
-- 🏗️ **HA / Multi-Node** — Pluggable `StateStore` with Redis backend; cross-node HTTP/hostname/path routing, TTL-refreshed heartbeat, shared cluster secret, and cross-node token revocation
 - 🐳 **Docker Ready** — Easy deployment with Docker and systemd
 
 ## Quick Start
 
 ### Installation
 
-**Homebrew (macOS/Linux)**
+**For v0.8.2, upgrade clients before the relay.** Read the [upgrade notes](CHANGELOG.md#v082) before enabling visitor access or retrying failed requests.
 
-```bash
-brew install lucientong/tap/wormhole
+Download the matching archive and `checksums.txt` from [GitHub Releases](https://github.com/lucientong/wormhole/releases). Compare the SHA-256 digest before extracting. For example, on Linux amd64, after v0.8.2 is published:
+
+```sh
+file=wormhole_0.8.2_linux_x86_64.tar.gz
+awk -v f="$file" '$2 == f { print $1 "  " f }' checksums.txt | sha256sum -c - &&
+  tar -xzf "$file" && ./wormhole version
 ```
 
-**Docker**
+Linux and macOS archives support x86_64 and arm64. Windows ships an x86_64 ZIP. For DEB/RPM read the [systemd path note](#systemd) first. Homebrew follows the tap's current version (`brew install lucientong/tap/wormhole`). The Docker image `lucientong/wormhole:0.8.2` arrives separately after the release job succeeds.
 
-```bash
-# Run client
-docker run --rm -it lucientong/wormhole client --server tunnel.example.com:7000 --local 8080
+The release archives and Linux packages embed the release version. The Docker build currently uses the default binary version (`dev`). Verify the image tag and digest. A plain `go install` also omits the release linker flags.
 
-# Run server
-docker run -d --cap-drop ALL --security-opt no-new-privileges:true \
-  -p 127.0.0.1:7000:7000 -p 127.0.0.1:80:8080 \
-  lucientong/wormhole server --http-port 8080
-```
+To build the full Inspector UI from the release source use Go 1.26.12, Node.js 20 and Make. `go install github.com/lucientong/wormhole/cmd/wormhole@v0.8.2` uses the fallback UI.
 
-**Go Install**
-
-```bash
-go install github.com/lucientong/wormhole/cmd/wormhole@latest
-```
-
-**Pre-built Binaries**
-
-Download from [GitHub Releases](https://github.com/lucientong/wormhole/releases).
-
-**Build from Source**
-
-```bash
-git clone https://github.com/lucientong/wormhole.git
+```sh
+git clone --branch v0.8.2 https://github.com/lucientong/wormhole.git
 cd wormhole && make build
+./dist/wormhole version
 ```
 
-### Try It Locally (3 Steps, No Domain, No Deploy)
+### Try it on loopback
 
-Everything below runs on `localhost` — no server to rent, no DNS to configure. Open three terminals:
+Run each command in a separate terminal. Use an empty directory with test files for Python. This example allows local visitors without credentials.
 
-```bash
-# Terminal 1 — start a server. --domain localhost is the default; --port
-# 17000/--http-port 8081 sidestep 7000/80, since 7000 is already taken by
-# macOS's AirPlay Receiver on some Macs and 80 needs root on most systems.
-wormhole server --port 17000 --http-port 8081
-
-# Terminal 2 — start literally any local service to expose, e.g. Python's
-# built-in file server (use whatever you're actually developing instead).
-python3 -m http.server 9000
-
-# Terminal 3 — start the client and note the "Forwarding" line it prints,
-# e.g. "Forwarding: http://a1b2c3d4e5f6.localhost -> http://127.0.0.1:9000"
-wormhole client --server localhost:17000 --local 9000
+```sh
+wormhole server --host 127.0.0.1 --port 17000 --http-port 8081
+python3 -m http.server 9000 --bind 127.0.0.1
+wormhole client --server 127.0.0.1:17000 --local 9000 --subdomain demo --p2p=false
 ```
 
-Then, from any terminal, verify the full loop with curl (swap in the subdomain the client printed — `*.localhost` resolves to `127.0.0.1` on macOS/Linux out of the box):
+Use the configured HTTP port even if the reported URL omits it.
 
-```bash
-curl http://a1b2c3d4e5f6.localhost:8081/
+```sh
+curl --noproxy '*' -H 'Host: demo.localhost' http://127.0.0.1:8081/
 ```
-
-A 200 response means traffic just went `curl → wormhole server → wormhole client → python3 http.server` and back. Swap step 2 for your real app (`--local <your-port>`) and you're exposing it.
 
 ### Usage
 
@@ -107,13 +81,10 @@ wormhole 8080
 wormhole client --local 8080
 
 # Connect to a specific server
-wormhole client --server tunnel.example.com:7000 --local 8080
+wormhole client --server tunnel.example.com:7000 --tls --local 8080
 
 # Request a specific subdomain
 wormhole client --local 8080 --subdomain myapp
-
-# Connect with TLS
-wormhole client --tls --server tunnel.example.com:7000 --local 8080
 
 # Enable traffic inspector
 wormhole client --local 8080 --inspector 4040
@@ -131,12 +102,12 @@ wormhole client --local 8080 --p2p=false
 wormhole nat-check
 
 # Load multi-tunnel config from YAML file (hot-reload with SIGHUP)
-wormhole client --config ~/.wormhole/tunnels.yaml
+wormhole client --config ~/.wormhole/tunnels.yaml --ctrl-port 7100
 
 # List active tunnels via local control API
-wormhole tunnels list
+wormhole tunnels list --ctrl-port 7100
 
-# SSO login via OIDC Device Code Flow
+# Login via OIDC Device Code Flow
 wormhole login --issuer https://accounts.google.com --client-id <id>
 
 # Direct client-to-client P2P (bypasses the relay entirely): peer A exposes,
@@ -146,7 +117,7 @@ wormhole client --local 8080 --subdomain peer-a   # on peer A
 wormhole connect peer-a --local 9090               # on peer B
 ```
 
-That's it! Your local service is now accessible from the internet.
+These examples assume a running relay. Use verified TLS for remote connections.
 
 ## Architecture
 
@@ -171,10 +142,10 @@ That's it! Your local service is now accessible from the internet.
 - **Inspector**: Client-side HTTP traffic capture with a real-time web UI (WebSocket push + REST API)
 - **P2P**: STUN-based NAT discovery (IPv4/IPv6 dual-stack) + UDP hole punching for direct connections, with automatic relay fallback
 - **Auth**: HMAC-SHA256 token signing with role-based access control (admin/member/viewer), pre-shared token mode for quick setup
-- **OIDC/SSO**: OIDC Discovery + JWKS JWT validation; OAuth2 Device Code Flow for CLI-based login; credentials persisted to `~/.wormhole/credentials.json`
+- **OIDC**: OIDC Discovery + JWKS JWT validation; OAuth2 Device Code Flow for CLI-based login; credentials persisted to `~/.wormhole/credentials.json`
 - **Audit Log**: Structured events (auth, tunnel, P2P) stored in memory (ring buffer) or SQLite; queryable via Admin API with CSV/JSON export
 - **Multi-Tunnel Config**: YAML config file with multiple tunnel definitions (client and server, via `--config`/`-c`); SIGHUP triggers diff-based hot-reload; local control API (`--ctrl-port`) for `wormhole tunnels list/create/delete` — add or remove tunnels on a running client without a restart
-- **HA / Multi-Node**: Pluggable `StateStore` interface; in-memory (single-node) or Redis backend; cluster heartbeat re-registers (TTL-refreshes) every active route so long-lived tunnels never expire out of Redis; subdomain/hostname/path routes all indexed cluster-wide; `--cluster-secret` authenticates inter-node proxy traffic; `--persistence redis` shares team/token-revocation state across nodes for instant cross-node logout; `/health` reports live Redis connectivity; TCP tunnels remain node-local under HA (see [architecture doc](docs/architecture.md#ha--multi-node-control-plane))
+- **Redis routing**: Pluggable `StateStore` interface; in-memory (single-node) or Redis backend; cluster heartbeat re-registers (TTL-refreshes) every active route so long-lived tunnels never expire out of Redis; subdomain/hostname/path routes all indexed cluster-wide; `--cluster-secret` authenticates inter-node proxy traffic; `--persistence redis` shares team/token-revocation state across nodes for instant cross-node logout; `/health` reports live Redis connectivity; TCP tunnels remain node-local under HA (see [architecture doc](docs/architecture.md#ha--multi-node-control-plane))
 - **Resource Limits & Version Negotiation**: `--max-concurrent-streams`/`--max-streams-per-client` cap in-flight data-plane streams (global + per-client) to bound resource usage under load; `--min-client-version` rejects clients below a configured semantic version; the server advertises its real feature set (`p2p`/`multi-tunnel`/`cluster`/`audit`, etc.) during auth and the client gates optional behavior (like sending a P2P offer) on what the server actually supports, rather than assuming
 - **Hot-Path Allocation Pooling**: the tunnel multiplexer's data-send path and every bidirectional proxy loop (HTTP response body, WebSocket, TCP tunnel, `wormhole connect`) reuse pooled scratch buffers instead of allocating fresh ones per write/connection, measurably cutting per-operation allocations under load (see [architecture doc](docs/architecture.md#hot-path-performance))
 - **Context-Aware Shutdown**: the server's root lifecycle context is canceled as the first step of `Shutdown()`, so operations blocked deep in the handler tree (auth handshake, TCP port allocation, P2P peer notification) unblock immediately instead of waiting out their own fixed timeouts; `tunnel.Stream` gained cancelable `ReadContext`/`WriteContext` variants, used consistently by every control-plane RPC on both server and client (auth, register, ping, stats, close, P2P offer/result), with zero added cost on the plain `Read`/`Write` data-plane hot path (see [architecture doc](docs/architecture.md#reliability--protocol-safeguards))
@@ -210,6 +181,8 @@ The non-root `wormhole` user needs write access to `/data` and read access to th
 
 ### Systemd
 
+**DEB/RPM** install `/usr/bin/wormhole`. The bundled unit calls `/usr/local/bin/wormhole`. Before starting it, create the `wormhole` system user and group if absent. Edit the installed unit to use `/usr/bin/wormhole`, preserving all server arguments. Inspect `systemctl cat wormhole-server` and run `sudo systemctl daemon-reload` after editing. Recheck the path on upgrade. The manual steps below assume an extracted binary and a source checkout.
+
 Replace the example domain and email in the unit. HTTPS uses 443 and ACME uses 80. State lives under `/var/lib/wormhole`. Configure `--require-auth` and an HMAC secret before exposing the service.
 
 ```bash
@@ -217,7 +190,7 @@ Replace the example domain and email in the unit. HTTPS uses 443 and ACME uses 8
 sudo cp wormhole /usr/local/bin/
 
 # Create user
-sudo useradd -r -s /bin/false wormhole
+sudo useradd -r -U -s /bin/false wormhole
 
 # Install service file
 sudo cp deployments/systemd/wormhole-server.service /etc/systemd/system/
@@ -230,11 +203,13 @@ sudo systemctl start wormhole-server
 
 ### Manual
 
+Set a private random `WORMHOLE_AUTH_SECRET` in the server environment first. Reserve port 80 for AutoTLS.
+
 ```bash
 wormhole server \
   --port 7000 \
   --domain tunnel.example.com \
-  --http-port 443 --tls
+  --http-port 443 --tls --require-auth
 ```
 
 ### Server Config File
@@ -244,7 +219,7 @@ Instead of a long flag invocation, the server can load its config from a YAML fi
 ```yaml
 # server.yml
 listen_addr: :7000
-http_addr: :80
+http_addr: :443
 admin_addr: 127.0.0.1:7001
 domain: tunnel.example.com
 
@@ -252,8 +227,7 @@ tls:
   enabled: true
 
 require_auth: true
-auth_secret: my-secret-key-at-least-16-chars
-min_client_version: 0.6.0
+auth_secret: REPLACE_WITH_A_PRIVATE_RANDOM_SECRET
 
 max_concurrent_streams: 10000
 max_streams_per_client: 500
@@ -263,6 +237,7 @@ persistence:
 
 audit:
   enabled: true
+  persistence: sqlite
   retention_days: 90
 ```
 
@@ -270,7 +245,7 @@ audit:
 wormhole server -c server.yml
 ```
 
-Only fields present in the file override the defaults — anything omitted keeps its normal flag-equivalent default, so a minimal file (e.g. just `domain:`) is valid.
+With `--config` the file and defaults supply server settings. Other server flags and their environment fallbacks are ignored. Replace the example secret with a private random value, restrict the file to the service user and reserve port 80 for AutoTLS.
 
 ## Configuration
 
@@ -292,6 +267,8 @@ Only fields present in the file override the defaults — anything omitted keeps
 | `--local-ca` | PEM trust roots for HTTPS/WSS upstreams | System roots |
 | `--protocol` / `-P` | Tunnel protocol: http, https, tcp, ws, wss, grpc (udp is rejected — the server has no UDP dataplane yet) | `http` |
 | `--hostname` | Custom hostname for routing | None |
+| `--visitor-env` | Environment variable name for the visitor secret | Disabled |
+| `--json` | Emit JSON readiness events | false |
 | `--path-prefix` | Path-based routing prefix | None |
 | `--config` | Path to YAML tunnel config file (multi-tunnel mode) | None |
 | `--ctrl-port` | Local control API port for `wormhole tunnels list` | 0 (disabled) |
@@ -302,18 +279,21 @@ Upgrade clients first. With a v0.8.1 client, the new server rejects HTTPS regist
 
 ### Visitor access and local JSON commands
 
-For an HTTP or WebSocket tunnel, set `HOOK_VISITOR` in the client environment to a separate random secret (for example, 32 random bytes encoded as hex). Use 32–256 printable ASCII characters without spaces. Pass only the environment variable name to the CLI. Start a loopback relay first.
+For an HTTP or WebSocket tunnel, set `HOOK_VISITOR` in the client environment to a separate random secret (for example, 32 random bytes encoded as hex). Use 32–256 printable ASCII characters without spaces. Pass only the environment variable name to the CLI. Stop the unprotected `demo` client first. Reuse the loopback server and Python backend above. Run this client in the foreground.
 
 ```sh
-wormhole client --server 127.0.0.1:7000 --local 8080 --subdomain hook \
+wormhole client --server 127.0.0.1:17000 --local 9000 --subdomain hook \
   --visitor-env HOOK_VISITOR --ctrl-port 7010 --inspector 4040 --json
 ```
 
-Send the value in `X-Wormhole-Visitor` on every HTTP request or WS upgrade. The relay checks it before forwarding and removes the header. Missing, invalid or duplicate credentials return 401. Application `Authorization` and publisher `--token` / `--require-auth` are independent. Use a WS client that supports custom headers. Never put this secret in a URL.
+Send the value in `X-Wormhole-Visitor` on every HTTP request or WS upgrade. The relay checks it before forwarding and removes the header. Missing, invalid or duplicate credentials return 401. Application `Authorization` and publisher `--token` / `--require-auth` are independent. The native browser WebSocket API cannot set this custom header. Use a client that can. Never put this secret in a URL.
 
 Read the newline-delimited `ready` event on stdout after each connection. It includes `tunnels` and the enabled `control` and `inspector` URLs. Logs go to stderr. Use the record ID from the list as `ID` in another shell. Replay sends the request again, which can repeat side effects. Incomplete requests and failed exchanges are rejected. Redacted headers are omitted. Deleting the tunnel leaves the process running until interrupted.
 
+In another trusted shell with the same exported secret, request a test file before listing records. Use `replay` only when safe.
+
 ```sh
+printf 'X-Wormhole-Visitor: %s\n' "$HOOK_VISITOR" | curl --noproxy '*' -H @- -H 'Host: hook.localhost' http://127.0.0.1:8081/
 wormhole tunnels list --json
 wormhole inspect list --port 4040 --json
 wormhole inspect get "$ID" --port 4040 --json
@@ -321,13 +301,14 @@ wormhole inspect replay "$ID" --port 4040 --json
 wormhole tunnels delete default --json
 ```
 
-Control and Inspector are local, unauthenticated APIs. Keep them on a trusted machine and never expose them through a tunnel. JSON and visitor modes use relay forwarding and IPv4 loopback management. `tunnels create --json` creates an **unprotected** temporary tunnel. For protection use the startup flag or the separate YAML map below. Select another environment variable and send SIGHUP to rotate the credential for new requests. Existing upgraded connections stay open.
+Control and Inspector are local, unauthenticated APIs. Keep them on a trusted machine and never expose them through a tunnel. JSON and visitor modes use relay forwarding and IPv4 loopback management. `tunnels create --json` creates an **unprotected** temporary tunnel. For protection use the startup flag or the separate YAML map below. For YAML, pre-load both secrets into the client process environment. Select another environment variable and send SIGHUP to rotate the credential for new requests. Existing upgraded connections stay open.
 
 ```yaml
-server: 127.0.0.1:7000
+server: 127.0.0.1:17000
+p2p: false
 protected_tunnels:
   hook:
-    local_port: 8080
+    local_port: 9000
     subdomain: hook
     visitor_env: HOOK_VISITOR
 ```
@@ -452,17 +433,19 @@ curl -X DELETE http://localhost:7100/tunnels/db
 
 ### Authentication
 
+For HMAC examples, supply a stable, random `WORMHOLE_AUTH_SECRET` and a separate `WORMHOLE_ADMIN_TOKEN` securely in the server environment. Use verified TLS outside loopback.
+
 Wormhole supports three authentication modes:
 
 ```bash
 # Simple pre-shared tokens
-wormhole server --require-auth --auth-tokens token1,token2
-wormhole client --server example.com:7000 --local 8080 --token token1
+wormhole server --host 127.0.0.1 --http-port 8081 --require-auth --auth-tokens token1,token2
+wormhole client --server 127.0.0.1:7000 --local 8080 --token token1 --p2p=false
 
 # HMAC-SHA256 signed tokens (for team management)
-wormhole server --require-auth --auth-secret "my-secret-at-least-16-chars"
+wormhole server --require-auth
 
-# OIDC / SSO (e.g. Google, Okta, Auth0)
+# OIDC (e.g. Google, Okta, Auth0)
 wormhole server --require-auth \
   --oidc-issuer https://accounts.google.com \
   --oidc-client-id <your-client-id>
@@ -479,7 +462,7 @@ wormhole server --require-auth \
 wormhole server --admin-token my-admin-secret
 ```
 
-### SSO Login (OIDC Device Code Flow)
+### Login (OIDC Device Code Flow)
 
 ```bash
 # Log in via your identity provider — browser URL is printed, token saved locally
@@ -489,27 +472,28 @@ wormhole login \
   --server tunnel.example.com:7000
 
 # Subsequent client commands automatically use the saved token
-wormhole client --server tunnel.example.com:7000 --local 8080
+wormhole client --server tunnel.example.com:7000 --tls --local 8080
 ```
 
 ### Multi-Tunnel Config File
 
 Create `~/.wormhole/tunnels.yaml`:
 
+Supply the publisher token through `WORMHOLE_TOKEN` if required. These named tunnels have no visitor check.
+
 ```yaml
 server: tunnel.example.com:7000
 tls: true
-token: my-team-token
 
 tunnels:
-  - name: web
+  web:
     local_port: 3000
     protocol: http
-  - name: api
+  api:
     local_port: 8080
     protocol: http
     subdomain: myapi
-  - name: db
+  db:
     local_port: 5432
     protocol: tcp
 ```
@@ -522,26 +506,28 @@ wormhole client --config ~/.wormhole/tunnels.yaml --ctrl-port 7100
 kill -HUP <wormhole-pid>
 
 # List running tunnels
-wormhole tunnels list
+wormhole tunnels list --ctrl-port 7100
 ```
 
 ### Persistent Storage
+
+For HMAC examples, supply a stable, random `WORMHOLE_AUTH_SECRET` and a separate `WORMHOLE_ADMIN_TOKEN` securely in the server environment. Use verified TLS outside loopback.
 
 By default, Wormhole uses in-memory storage, which is lost on restart. To persist team data and token revocations, enable SQLite storage:
 
 ```bash
 # Enable SQLite persistence (default path: ~/.wormhole/wormhole.db)
-wormhole server --require-auth --auth-secret "my-secret" --persistence sqlite
+wormhole server --require-auth --persistence sqlite
 
 # Specify custom database path
-wormhole server --require-auth --auth-secret "my-secret" \
+wormhole server --require-auth \
   --persistence sqlite \
   --persistence-path /var/lib/wormhole/data.db
 
 # Redis-backed persistence: shares team/revocation state across HA nodes
-# (see "High Availability / Multi-Node" below); falls back to
+# (see "Redis routing across nodes" below); falls back to
 # --cluster-redis-addr if --auth-redis-addr isn't set
-wormhole server --require-auth --auth-secret "my-secret" \
+wormhole server --require-auth \
   --persistence redis \
   --auth-redis-addr redis.internal:6379
 ```
@@ -568,26 +554,28 @@ curl -H "Authorization: Bearer <token>" \
   "http://localhost:7001/audit/export?format=csv" -o audit.csv
 ```
 
-### High Availability / Multi-Node
+### Redis routing across nodes
+
+Use the same nonempty random `CLUSTER_SECRET` on both nodes. Set each node address to its internal HTTP listener. These examples require an isolated network and do not support visitor protection.
 
 ```bash
 # Node 1
 wormhole server \
   --cluster-backend redis \
   --cluster-redis-addr redis.internal:6379 \
-  --cluster-secret "$(openssl rand -hex 32)" \
+  --cluster-secret "$CLUSTER_SECRET" \
   --persistence redis \
   --domain tunnel.example.com \
-  --cluster-node-addr 10.0.0.1:7000
+  --cluster-node-addr 10.0.0.1:80
 
 # Node 2 (same Redis + cluster secret, node ID defaults to os.Hostname())
 wormhole server \
   --cluster-backend redis \
   --cluster-redis-addr redis.internal:6379 \
-  --cluster-secret "$(openssl rand -hex 32)" \
+  --cluster-secret "$CLUSTER_SECRET" \
   --persistence redis \
   --domain tunnel.example.com \
-  --cluster-node-addr 10.0.0.2:7000
+  --cluster-node-addr 10.0.0.2:80
 ```
 
 Each node:
@@ -654,7 +642,8 @@ wormhole/
 │   │       ├── client.go   # wormhole client
 │   │       ├── server.go   # wormhole server
 │   │       ├── connect.go  # wormhole connect (client-to-client P2P, no relay)
-│   │       ├── tunnels.go  # wormhole tunnels list
+│   │       ├── tunnels.go  # wormhole tunnels list/create/delete
+│   │       ├── inspect.go  # wormhole inspect list/get/replay
 │   │       └── login.go    # wormhole login (OIDC Device Flow)
 │   ├── server/           # Standalone server entry (thin wrapper)
 │   └── client/           # Standalone client entry (thin wrapper)
@@ -664,7 +653,7 @@ wormhole/
 │   │   ├── state.go        # StateStore interface
 │   │   ├── state_memory.go # In-memory StateStore (single-node)
 │   │   ├── state_redis.go  # Redis StateStore (multi-node)
-│   │   └── cluster.go      # Heartbeat, dead-node eviction, cross-node proxy
+│   │   └── tunnel_registry.go # Routes and cluster heartbeat
 │   ├── tunnel/           # Core tunneling (mux, frame, stream)
 │   ├── inspector/        # Traffic inspection (capture, storage, websocket)
 │   ├── p2p/              # P2P direct connection (STUN, hole punch, predictor, UDPMux, UDPStream)
@@ -695,27 +684,27 @@ Wormhole is designed with security in mind, but as a tunneling tool that exposes
 | **TLS Encryption** | HTTP listener and tunnel control channel encrypted via TLS 1.2+ with Let's Encrypt auto-certificates or manual certificates; client supports `--tls` / `--tls-insecure` / `--tls-ca` |
 | **P2P E2E Encryption** | X25519 ECDH key exchange + AES-256-GCM for direct P2P connections |
 | **HMAC-SHA256 Tokens** | Signed team tokens with expiration and revocation support |
-| **OIDC / SSO** | OIDC Discovery + JWKS JWT validation; claims-based team/role mapping; no password ever stored |
+| **OIDC** | OIDC Discovery + JWKS JWT validation; claims-based team/role mapping; no password ever stored |
 | **RBAC** | Role-based access control (admin / member / viewer); write operations (register/close a tunnel) require `PermissionWrite` — `viewer` tokens are rejected server-side, not just hidden in the UI |
 | **Rate Limiting** | Automatic IP blocking after repeated authentication failures |
 | **Token Revocation** | Individual token blacklist + team-level bulk revocation (version-based) with persistent storage |
 | **Constant-time Auth** | Admin token comparison uses `crypto/subtle` to prevent timing attacks |
 | **Request Limits** | MaxHeaderBytes and request body size limits to mitigate DoS |
-| **Audit Logging** | Immutable structured event log (auth, tunnel, P2P) with SQLite persistence, Admin API export, and a configurable retention sweep (`--audit-retention-days`, default 90) |
+| **Audit Logging** | Structured event log (auth, tunnel, P2P) with SQLite persistence, Admin API export, and a configurable retention sweep (`--audit-retention-days`, default 90) |
 | **Metrics Protection** | `/metrics` requires the same admin authentication as the rest of the Admin API — it is never exposed unauthenticated |
 | **Atomic Subdomain Reservation** | Subdomain claims are reserved atomically (local map / Redis `SETNX`); a genuine conflict with a live owner rejects the connecting client instead of silently overwriting the existing route |
 
-### Production Deployment Checklist
+### Deployment checklist
+
+For HMAC examples, supply a stable, random `WORMHOLE_AUTH_SECRET` and a separate `WORMHOLE_ADMIN_TOKEN` securely in the server environment. Use verified TLS outside loopback.
 
 > ⚠️ **Do not use default settings in production.** Follow this checklist to harden your deployment.
 
 ```bash
 wormhole server \
   --domain tunnel.example.com \
-  --tls \
+  --http-port 443 --tls \
   --require-auth \
-  --auth-secret "$(openssl rand -base64 32)" \
-  --admin-token "$(openssl rand -hex 16)" \
   --persistence sqlite \
   --persistence-path /var/lib/wormhole/wormhole.db \
   --audit \
@@ -725,16 +714,17 @@ wormhole server \
 - [ ] **Enable TLS** (`--tls`): Without TLS, all traffic (including auth tokens) is transmitted in plaintext. Always enable TLS in production.
 - [ ] **Enable Authentication** (`--require-auth`): Without auth, anyone can create tunnels on your server.
 - [ ] **Set a strong auth secret** (`--auth-secret`): Use at least 32 random characters. This secret signs all team tokens.
-- [ ] **Protect the Admin API** (`--admin-token`): Without this, anyone with network access to the admin port can manage your server.
+- [ ] **Protect the Admin API** (`--admin-token`): Without a token, other processes on the host can access the API.
 - [ ] **Use persistent storage** (`--persistence sqlite`): Ensures token revocations survive server restarts.
-- [ ] **Enable audit logging** (`--audit --audit-persistence sqlite`): Maintains an immutable record of authentication events and tunnel lifecycle.
-- [ ] **Restrict admin port access**: Admin binds to `127.0.0.1` by default. If remote access is needed, use `--admin-host 0.0.0.0 --admin-token <token>`.
+- [ ] **Enable audit logging** (`--audit --audit-persistence sqlite`): Maintains a persistent record of authentication events and tunnel lifecycle.
+
+Keep the admin API on `127.0.0.1`.
 
 ### Security Considerations
 
 #### Tunnel Control-Channel TLS
 
-`--tunnel-tls` controls TLS on the tunnel *control* listener (where auth tokens travel), independently of `--tls` (which controls the HTTP data-plane listener). If you don't pass `--tunnel-tls` explicitly, it defaults to `--tls`'s value — **and additionally defaults to `true` whenever `--require-auth` is set together with a real `--domain`**, since requiring authentication while leaving the channel that carries those tokens unencrypted defeats the purpose. If auth is required but no domain/cert is available to source a certificate from, the server logs a loud warning and starts anyway (a broken TLS *config* on that scenario, e.g. bad cert paths, fails the server startup instead of silently falling back to plaintext).
+`--tunnel-tls` defaults on with `--tls` or with both `--require-auth` and a real domain. If either enabled listener fails TLS setup the server exits, even without authentication. With TLS disabled, credentials can travel in plaintext. For AutoTLS, reserve port 80 for HTTP-01 and use a separate HTTPS port.
 
 #### P2P Mode
 
@@ -771,7 +761,7 @@ wormhole nat-check --timeout 15   # slower network, give STUN more time
 The traffic inspector captures and displays HTTP request/response data. In production:
 
 - **Do not enable the inspector** on public-facing deployments
-- The inspector binds to **`127.0.0.1`** by default — use `--inspector-host 0.0.0.0` to allow external access (not recommended)
+- Keep Inspector on `127.0.0.1`. URLs and bodies may contain secrets even after header redaction.
 - CORS is restricted to localhost origins by default
 - Sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `X-Api-Key`, etc.) are redacted in captured requests/responses regardless of these settings, and the default per-record body capture limit is 256KB
 
@@ -781,7 +771,8 @@ If `--admin-token` is not configured, the Admin API **only allows requests from 
 - Local access (e.g. `curl http://localhost:7001/stats`) works without a token
 - Remote access requires `--admin-token` to be configured
 
-The admin API binds to `127.0.0.1` by default. If you need remote access, use `--admin-host 0.0.0.0 --admin-token <token>`.
+
+Keep the admin API on `127.0.0.1`.
 
 Always configure `--admin-token` in production.
 

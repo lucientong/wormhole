@@ -1,6 +1,6 @@
 #!/bin/bash
-# Wormhole one-line installer
-# Usage: curl -fsSL https://install.wormhole.dev | bash
+# Optional installer for the latest GitHub release. Run from a trusted checkout.
+# This script does not verify digests. See README.md for manual SHA-256 verification.
 
 set -euo pipefail
 

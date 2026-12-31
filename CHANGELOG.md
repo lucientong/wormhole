@@ -6,9 +6,13 @@ All notable changes to Wormhole are documented here. See [README.md](README.md) 
 
 ## v0.8.2
 
-Closes out the fifth (and, per the accompanying review, final for now) round of independent security/correctness auditing. `Mux.sendError`/`sendHandshake`/`sendPing` now get the same bounded `ctrlCh` wait that `sendPong`/`sendWindowUpdate` already had: previously, if a peer's slow reads backed up `sendLoop` long enough to fill the control-frame queue, `recvLoop` could block indefinitely inside `sendError` (called synchronously when the accept backlog is full), starving every other stream on that connection. All three now time out and count toward `Mux.CtrlFrameDrops()` like their siblings. Also fixed a stale doc comment: the architecture docs described cross-node route resolution priority as hostname → path-prefix → subdomain; the actual (and correct) order has always been hostname → subdomain → path-prefix, matching the local router.
+**Upgrade publishers first, then the relay.** A v0.8.1 client can silently truncate an upload or download even with a 200 response. With a legacy client the updated relay rejects HTTPS registration and returns 502 for WebSocket upgrades and HTTP bodies of unknown length or over 256 KiB. A rejected response can follow a completed write. Check the backend before retrying. Enable new capabilities only after both ends are updated.
 
-No new HIGH or unresolved MEDIUM findings came out of this review round — see `docs/personal/review-v0.10.md` for the full report.
+- HTTP streams can be reused with compatible peers. Flow control retries pending credits and bounds queued buffers. The client verifies certificates and hostnames for local HTTPS/WSS services. `--local-ca` sets their trust roots independently of relay TLS.
+- Single-node HTTP/WS tunnels can require `X-Wormhole-Visitor` before forwarding. Publisher authentication and application credentials remain separate. See the [visitor and JSON examples](README.md#visitor-access-and-local-json-commands) for limitations and rotation.
+- `client --json` reports readiness. `tunnels` and `inspect` support local JSON automation. Replay can repeat writes. Keep both unauthenticated APIs on a trusted loopback interface.
+- TLS setup errors now stop startup even when publisher authentication is optional. Forwarded headers and OIDC verification are stricter. The build uses Go 1.26.12 and updated Go dependencies.
+- CGO-free builds support SQLite for revocations and audit events. Back up existing databases before upgrading and allow writes for WAL sidecars. The non-root container uses port 8080 for HTTP. Review volume ownership, systemd paths and the [deployment guide](README.md#server-deployment). Packages include third-party notices.
 
 ## v0.8.1
 

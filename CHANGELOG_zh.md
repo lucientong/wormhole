@@ -6,9 +6,13 @@
 
 ## v0.8.2
 
-收官第五轮独立安全/正确性专项审查（依据本轮复核结论，暂无需再安排下一轮同等规模审查）。`Mux` 的 `sendError`/`sendHandshake`/`sendPing` 现在具备与 `sendPong`/`sendWindowUpdate` 相同的 `ctrlCh` 有限等待：此前若对端慢读导致 `sendLoop` 长期占满控制帧队列，`recvLoop` 可能永久阻塞在 `sendError`（accept 队列打满时同步调用）里，拖垮该连接上所有其他 stream。三者现在都会超时并计入 `Mux.CtrlFrameDrops()`。同时修正了一处过期的文档描述：架构文档此前把跨节点路由解析优先级写成 hostname → path 前缀 → subdomain，实际（且正确）的顺序一直是 hostname → subdomain → path 前缀，与本地路由表一致。
+**先升级发布隧道的客户端，再升级中继。** v0.8.1 客户端即使返回 200 也可能静默截断上传或下载。遇到旧客户端时，新中继拒绝 HTTPS 注册，对 WebSocket 升级、长度未知或超过 256 KiB 的 HTTP 正文返回 502。响应被拒绝时，后端可能已完成写入，重试前先核对。两端升级后再启用新能力。
 
-本轮复核未发现新的 HIGH 或遗留未处理的 MEDIUM 问题，完整报告见 `docs/personal/review-v0.10.md`。
+- 兼容端点可复用 HTTP 流。流控补发窗口额度，限制排队缓冲。本地 HTTPS/WSS 校验证书及主机名，`--local-ca` 独立于中继 TLS。
+- 单节点 HTTP/WS 隧道可在转发前校验 `X-Wormhole-Visitor`，与发布端认证、应用凭据相互独立。限制与轮换方式见[访客保护和 JSON 示例](README_zh.md#访客保护与本机-json-命令)。
+- `client --json` 输出就绪事件，`tunnels` 和 `inspect` 支持本机 JSON 自动化。回放可能重复写入，两个免鉴权接口都应限于可信主机的回环地址。
+- 即使发布端认证可选，TLS 初始化失败也会终止启动。加强转发头处理和 OIDC 校验，更新 Go 依赖并使用 Go 1.26.12 构建。
+- 无 CGO 构建支持将吊销记录和审计事件写入 SQLite。升级前备份旧库并确保目录可写入 WAL 辅助文件。非 root 容器的 HTTP 端口改为 8080。请核对卷权限和 systemd 路径，参见[部署说明](README_zh.md#服务器部署)。软件包附第三方许可声明。
 
 ## v0.8.1
 
