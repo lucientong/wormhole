@@ -989,22 +989,9 @@ SQLite 存储：
 | `/tokens/generate` | POST | 为团队生成 Token |
 | `/tokens/revoke` | POST | 吊销 Token |
 
-### 客户端 Token 持久化
+### 发布端凭据
 
-客户端将认证 Token 存储在本地（`~/.wormhole/config.yaml`）：
-
-```yaml
-server_addr: "tunnel.example.com:7000"
-token: "eyJ0ZWFtIjoiYWxwaGEiLCJyb2xlIjoibWVtYmVyIi4uLn0.xxx"
-subdomain: "myapp"
-tls_enabled: true
-tls_insecure: false
-p2p_enabled: true
-```
-
-- Token 以限制性权限保存（0600）
-- 命令行标志覆盖持久化配置
-- `--save-token` 标志在成功认证后持久化 Token
+`wormhole login` 默认将身份提供方凭据保存在 `~/.wormhole/credentials.json`。登录和客户端使用相同的 `--server` 地址，限制凭据文件访问。隧道访客密钥单独存放在 `--visitor-env` 指定的环境变量中。
 
 ---
 
@@ -1014,7 +1001,7 @@ p2p_enabled: true
 
 - Server 支持 TLS 终止（Let's Encrypt 自动证书 或 手动证书）
 - Client-Server 隧道控制链路支持 TLS 加密（客户端 `--tls` / `--tls-insecure` / `--tls-ca` 标志）
-- 隧道**控制**监听器（认证 token 走的那条链路）拥有自己独立的 TLS 设置（`--tunnel-tls`，通过 `TLSManager.TunnelTLSConfig()`/`WrapTunnelListenerStrict()` 实现），而不是继承 HTTP 数据面监听器的 TLS 配置——它默认跟随 `--tls` 的取值，并且在 `--require-auth` 配合真实 `--domain` 时额外默认开启，因为要求认证却让承载这些 token 的链路保持未加密，会直接违背认证本身的意义。当认证是必需项时，TLS *配置*错误（例如证书路径不对）会直接导致服务端启动失败，而不是静默退回明文
+- 开启 `--tls`，或同时配置 `--require-auth` 和真实域名时，默认启用 `--tunnel-tls`。任一已启用 TLS 的监听器初始化失败，服务端都会退出，即使未要求认证。关闭 TLS 时凭据可能以明文传输。使用 AutoTLS 时需为 HTTP-01 留出 80 端口，HTTPS 使用独立端口。
 
 ### P2P 端到端加密
 
@@ -1144,19 +1131,20 @@ wormhole login --issuer <url> --client-id <id>
 
 基于 YAML 的客户端配置，可以声明式地定义多个隧道：
 
+客户端按隧道名读取映射。`tunnels` 中的条目不校验访客密钥。受保护的 HTTP/WS 使用独立的 `protected_tunnels` 映射和 `visitor_env`。单节点中继在分发或升级前校验并移除 `X-Wormhole-Visitor`。非数字回环地址要求两个监听器使用经验证的 TLS。见[客户端示例](../README_zh.md#访客保护与本机-json-命令)。
+
 ```yaml
 server: tunnel.example.com:7000
 tls: true
-token: my-team-token
 
 tunnels:
-  - name: web
+  web:
     local_port: 3000
     protocol: http
-  - name: api
+  api:
     local_port: 8080
     subdomain: myapi
-  - name: db
+  db:
     local_port: 5432
     protocol: tcp
 ```
@@ -1405,7 +1393,7 @@ WebSocket 和 TCP 隧道代理路径并发泵送两个方向（client→local �
 - `Mux` 持有一个 `dataBufPool`（`sync.Pool`），`sendData` 从池里借一个缓冲区，代替每次 `Stream.Write` 都执行 `make([]byte, len(data)); copy(...)`；帧写入连接后立刻归还该缓冲区。
 - `copyWithPooledBuffer(dst, src)` 是 `io.Copy` 的直接替代品（通过 `io.CopyBuffer` 实现），背后是一个包级池（`pkg/server` 和 `pkg/client` 各有自己的一份），被每一条转发循环使用：服务端的 HTTP 响应体拷贝、WebSocket 代理、TCP 隧道代理，以及客户端的中继模式 `dialAndProxy` 和 `wormhole connect` 的 `proxyConnectConn`。
 
-`forwardHTTPWithInspect` 用 `io.LimitReader(body, MaxBodySize+1)` 限定了请求/响应正文的读取——开启 `--inspector` 后，无论上传/下载多大，都不会无限制地缓冲进内存。`Inspector.MaxBodySize()` 暴露了配置的上限，方便 `inspector` 包外的调用方按 `Capture` 实际会存储的口径来限定自己的读取。这只影响开启了检查器的代码路径；不带检查的中继/P2P 转发仍然完全不设上限，因为 Inspector 本身的定位是调试辅助工具，而不是给生产环境大流量场景开启的东西。
+Inspector 独立限制正文捕获量。回放会再次请求原本地服务，可能重复写入。请求不完整或传输失败时拒绝回放，已脱敏请求头不参与回放。
 
 ---
 
@@ -1451,7 +1439,7 @@ Admin API（默认仅本机可访问，除非设置了 `--admin-token`）是第�
 | client 注册失败，报 `subdomain "x" already in use` / `already registered` | 另一个活跃会话已经占用了这个 subdomain（`ErrSubdomainConflict`，`router.go` 的注册检查）——这是刻意强制的行为，参见[路由注册的可用性与一致性权衡](#路由注册的可用性与一致性权衡) | `GET /clients` 看看现在是谁占着；一个因死会话残留的条目应该在其 mux 关闭后自动清理（HA 下则是等集群 TTL 过期） |
 | 鉴权本来是好的，突然一直失败 | HMAC token 过期或被撤销；OIDC issuer/JWKS 暂时不可达；来源 IP 因不相关的失败被限流封禁 | `GET /audit?type=auth_failure`，`GET /ratelimit` |
 | `wormhole connect`（或 P2P 加速的中继）总是降级，从来打不通直连 | 一方或双方在 Symmetric NAT 后面——这是[NAT 穿透策略](#nat-穿透策略)下预期内、不算 bug 的结果 | 两端都跑一下 `wormhole nat-check`；观察 `p2p_connections_total{result="fallback"}` 是否在增长 |
-| server 启动时打出一条很显眼的 TLS 告警，但仍然启动了 | `--require-auth` + 真实的 `--domain` 会默认隐含开启 `--tunnel-tls`，但当时凑不出可用的证书材料（见[隧道控制链路 TLS](../README_zh.md#隧道控制链路-tls)） | 提供 `--cert`/`--key`，或确认 ACME 用的域名真的能在 80/443 上被访问到 |
+| 启动时警告认证链路为明文 | 要求发布端认证但关闭了隧道 TLS | 发送凭据前配置证书并启用 `--tunnel-tls`。TLS 配置无效时启动会失败。 |
 | client 被拒绝，报 `client version "x" rejected: ...` | server 的 `--min-client-version` 比正在连接的 client 版本更新 | 升级 client，或者调低/去掉 `--min-client-version` |
 | HA 模式下 `/health` 报 `"degraded"` | 这个节点连不上 Redis 支撑的 `StateStore` | 单独检查这台节点的 Redis 连通性——其他节点可能是健康的，互不影响 |
 | 某条路由本来在某个节点本地可用，但 `wormhole_cluster_route_conflicts_total` 增加后在该节点消失 | 该节点发现 Redis 已经把同一个 route key 映射给另一个存活持有者，因此自动摘除了自己的本地陈旧路由以维持集群一致性 | 查日志里的 `dropped this node's local split-brain route`，再看 `/clients`；让受影响 client 重连或注册一个不冲突的路由 |

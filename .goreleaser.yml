@@ -75,22 +75,19 @@ release:
   name_template: "v{{.Version}}"
   header: |
     ## Wormhole v{{.Version}}
-    
-    A zero-config tunnel tool to expose local services to the internet.
+
+    Upgrade publishing clients before the relay. A legacy client can truncate HTTP bodies.
+    Check whether a write took effect before retrying a 502.
+    See the [upgrade notes](https://github.com/lucientong/wormhole/blob/{{.Tag}}/CHANGELOG.md).
   footer: |
     ---
-    
-    ### Quick Install
-    
-    ```bash
-    curl -sSL https://install.wormhole.dev | sh
-    ```
-    
-    ### Docker
-    
-    ```bash
-    docker pull lucientong/wormhole:{{.Version}}
-    ```
+
+    ### Installation
+
+    Download the archive for your platform and `checksums.txt` from this release.
+    Compare the SHA-256 digest before extracting. Run `wormhole version` to check the binary.
+    See the [installation guide](https://github.com/lucientong/wormhole/blob/{{.Tag}}/README.md)
+    for Linux service paths and the separate Docker image published after this job.
 
 brews:
   - name: wormhole

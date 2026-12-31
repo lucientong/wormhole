@@ -1011,22 +1011,9 @@ SQLite stores:
 | `/tokens/generate` | POST | Generate token for a team |
 | `/tokens/revoke` | POST | Revoke a token |
 
-### Client Token Persistence
+### Publisher credentials
 
-The client stores authentication tokens locally (`~/.wormhole/config.yaml`):
-
-```yaml
-server_addr: "tunnel.example.com:7000"
-token: "eyJ0ZWFtIjoiYWxwaGEiLCJyb2xlIjoibWVtYmVyIi4uLn0.xxx"
-subdomain: "myapp"
-tls_enabled: true
-tls_insecure: false
-p2p_enabled: true
-```
-
-- Tokens are saved with restrictive permissions (0600)
-- Command-line flags override persistent config
-- `--save-token` flag persists token after successful auth
+`wormhole login` saves provider credentials to `~/.wormhole/credentials.json` by default. Associate them with the same `--server` used by the client. Keep the file private. A tunnel visitor secret belongs in the separate environment variable named by `--visitor-env`.
 
 ---
 
@@ -1036,7 +1023,7 @@ p2p_enabled: true
 
 - Server supports TLS termination (Let's Encrypt auto-certs or manual certificates)
 - Client-Server tunnel connection supports TLS encryption (client `--tls` / `--tls-insecure` / `--tls-ca` flags)
-- The tunnel *control* listener (where auth tokens travel) has its own independent TLS setting (`--tunnel-tls`, via `TLSManager.TunnelTLSConfig()`/`WrapTunnelListenerStrict()`) rather than inheriting the HTTP data-plane listener's TLS config — it defaults to `--tls`'s value, and additionally defaults to `true` whenever `--require-auth` is combined with a real `--domain`, since requiring authentication while leaving the channel that carries those tokens unencrypted would defeat the purpose. A TLS *config* error (e.g. bad cert paths) fails server startup outright when auth is required, instead of silently falling back to plaintext
+- `--tunnel-tls` defaults on with `--tls` or with both `--require-auth` and a real domain. If either enabled listener fails TLS setup the server exits, even without authentication. With TLS disabled, credentials can travel in plaintext. For AutoTLS, reserve port 80 for HTTP-01 and use a separate HTTPS port.
 
 ### P2P End-to-End Encryption
 
@@ -1166,19 +1153,20 @@ wormhole login --issuer <url> --client-id <id>
 
 YAML-based client configuration enables declaring multiple tunnels declaratively:
 
+The client reads a map keyed by tunnel name. `tunnels` entries have no visitor check. For protected HTTP/WS use a separate `protected_tunnels` map with `visitor_env`. The single-node relay checks and strips `X-Wormhole-Visitor` before dispatch or upgrade. Outside numeric loopback, use verified TLS on both listeners. See the [client examples](../README.md#visitor-access-and-local-json-commands).
+
 ```yaml
 server: tunnel.example.com:7000
 tls: true
-token: my-team-token
 
 tunnels:
-  - name: web
+  web:
     local_port: 3000
     protocol: http
-  - name: api
+  api:
     local_port: 8080
     subdomain: myapi
-  - name: db
+  db:
     local_port: 5432
     protocol: tcp
 ```
@@ -1427,7 +1415,7 @@ The tunnel multiplexer's data-send path and every bidirectional proxy loop reuse
 - `Mux` owns a `dataBufPool` (`sync.Pool`) that `sendData` borrows from instead of doing `make([]byte, len(data)); copy(...)` on every `Stream.Write`; the buffer is returned once the frame has been written to the connection.
 - `copyWithPooledBuffer(dst, src)` is a drop-in `io.Copy` replacement (via `io.CopyBuffer`) backed by a package-level pool (`pkg/server` and `pkg/client` each keep their own), used by every forwarding loop: the server's HTTP response body copy, WebSocket proxy, and TCP tunnel proxy, and the client's relay-mode `dialAndProxy` and `wormhole connect`'s `proxyConnectConn`.
 
-`forwardHTTPWithInspect` bounds its request/response body reads with `io.LimitReader(body, MaxBodySize+1)` — enabling `--inspector` never buffers an unbounded body in memory regardless of upload/download size. `Inspector.MaxBodySize()` exposes the configured limit so callers outside the `inspector` package can size their own reads consistently with what `Capture` stores. This only applies to the inspector code path; relay/P2P forwarding without inspection remains fully unbounded, since the inspector is a debugging aid rather than something enabled for large-payload production traffic.
+Inspector limits captured body data independently of forwarding. Replay targets the original local service and can repeat writes. Incomplete requests and failed exchanges are rejected. Redacted headers are omitted.
 
 ---
 
@@ -1473,7 +1461,7 @@ Defined in `pkg/server/metrics.go` under the `wormhole_` namespace, alongside th
 | Client registration fails with `subdomain "x" already in use` / `already registered` | Another live session already owns that subdomain (`ErrSubdomainConflict`, `router.go`'s registration checks) — this is enforced deliberately, see [Availability vs. Consistency Trade-off](#availability-vs-consistency-trade-off-on-route-registration) | `GET /clients` to see who currently owns it; a stale entry from a dead session should self-clear once that session's mux closes (or its cluster TTL expires under HA) |
 | Auth keeps failing right after it was working | Token expired (HMAC mode) or revoked; OIDC issuer/JWKS temporarily unreachable; source IP got rate-limited after unrelated failures | `GET /audit?type=auth_failure`, `GET /ratelimit` |
 | `wormhole connect` (or P2P-accelerated relay) always falls back, never goes direct | One or both peers are behind Symmetric NAT — this is an expected, not-a-bug outcome of [NAT Traversal Strategy](#nat-traversal-strategy) | `wormhole nat-check` on both ends; look for `p2p_connections_total{result="fallback"}` growth |
-| Server logs a loud startup warning about TLS but still starts | `--require-auth` + a real `--domain` implies `--tunnel-tls` by default, but no cert material could be sourced ([Tunnel Control-Channel TLS](../README.md#tunnel-control-channel-tls)) | Fix by providing `--cert`/`--key` or ensuring the ACME domain is actually reachable on 80/443 |
+| Warning about plaintext authentication | Publisher authentication is enabled with tunnel TLS off | Configure certificates and enable `--tunnel-tls` before sending credentials. An invalid TLS configuration stops startup. |
 | Client rejected with `client version "x" rejected: ...` | Server's `--min-client-version` is newer than the connecting client | Upgrade the client, or lower/unset `--min-client-version` |
 | `/health` reports `"degraded"` under HA | The Redis-backed `StateStore` is unreachable from this node | Check Redis connectivity from that specific node; other nodes may be healthy independently |
 | A route works locally on one node, then disappears there after `wormhole_cluster_route_conflicts_total` increments | That node detected that Redis now maps the route key to a different live owner, so it dropped its stale local route to preserve cluster consistency | Check logs for `dropped this node's local split-brain route`, inspect `/clients`, and let the affected client reconnect/register a non-conflicting route |
