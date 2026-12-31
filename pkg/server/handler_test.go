@@ -312,6 +312,7 @@ func TestHTTPHandler_ForwardHTTP(t *testing.T) {
 	// Register a client session with the router.
 	session := &ClientSession{
 		ID:        "test-session",
+		Tunnels:   []*TunnelInfo{{ID: "registered"}},
 		Subdomain: "myapp",
 		Mux:       serverMux,
 		CreatedAt: time.Now(),
@@ -409,6 +410,7 @@ func TestHTTPHandler_ForwardHTTP_ClientError(t *testing.T) {
 
 	session := &ClientSession{
 		ID:        "test-session-2",
+		Tunnels:   []*TunnelInfo{{ID: "registered"}},
 		Subdomain: "broken",
 		Mux:       serverMux,
 		CreatedAt: time.Now(),
@@ -436,7 +438,7 @@ func TestHTTPHandler_ServeHTTP_RejectsSaturatedGlobalLimit(t *testing.T) {
 	router := NewRouter("test.example.com")
 	handler := newProxyService(router, server.registry, server.config, server.metrics, &server.stats, server.serverCtx)
 
-	session := &ClientSession{ID: "occupier", Subdomain: "busy"}
+	session := &ClientSession{ID: "occupier", Tunnels: []*TunnelInfo{{ID: "registered"}}, Subdomain: "busy"}
 	require.NoError(t, router.RegisterSubdomain("busy", session))
 
 	// Occupy the only global slot and never release it.
@@ -463,7 +465,7 @@ func TestHTTPHandler_ServeHTTP_RejectsSaturatedPerClientLimit(t *testing.T) {
 	router := NewRouter("test.example.com")
 	handler := newProxyService(router, server.registry, server.config, server.metrics, &server.stats, server.serverCtx)
 
-	session := &ClientSession{ID: "noisy-client", Subdomain: "noisy"}
+	session := &ClientSession{ID: "noisy-client", Tunnels: []*TunnelInfo{{ID: "registered"}}, Subdomain: "noisy"}
 	require.NoError(t, router.RegisterSubdomain("noisy", session))
 
 	occupierRelease, err := handler.tryAcquireStreamSlot(session)
@@ -554,6 +556,7 @@ func TestHTTPHandler_HandleWebSocket(t *testing.T) {
 
 	session := &ClientSession{
 		ID:        "ws-session",
+		Tunnels:   []*TunnelInfo{{ID: "registered"}},
 		httpReuse: true,
 		Subdomain: "wsapp",
 		Mux:       serverMux,
@@ -695,6 +698,7 @@ func TestHTTPHandler_HandleWebSocket_NonHijackable(t *testing.T) {
 
 	session := &ClientSession{
 		ID:        "ws-nohijack",
+		Tunnels:   []*TunnelInfo{{ID: "registered"}},
 		Subdomain: "wsnh",
 		Mux:       serverMux,
 		CreatedAt: time.Now(),
@@ -751,6 +755,7 @@ func TestHTTPHandler_ForwardHTTP_LargeBody(t *testing.T) {
 
 	session := &ClientSession{
 		ID:        "large-body-session",
+		Tunnels:   []*TunnelInfo{{ID: "registered"}},
 		Subdomain: "bigapp",
 		Mux:       serverMux,
 		CreatedAt: time.Now(),

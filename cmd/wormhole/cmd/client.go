@@ -47,6 +47,7 @@ var (
 	clientPathPrefix    string
 	clientConfigFile    string
 	clientCtrlPort      int
+	clientVisitorEnv    string
 )
 
 // clientCmd represents the client command.
@@ -77,6 +78,7 @@ Examples:
 }
 
 func init() {
+	clientCmd.Flags().StringVar(&clientVisitorEnv, "visitor-env", "", "Name of environment variable holding a separate visitor secret (HTTP/WS)")
 	clientCmd.Flags().StringVarP(&clientServer, "server", "s", "localhost:7000", "Server address to connect to")
 	clientCmd.Flags().IntVarP(&clientLocalPort, "local", "l", 0, "Local port to expose")
 	clientCmd.Flags().StringVar(&clientLocalHost, "local-host", "127.0.0.1", "Local host to forward to")
@@ -99,7 +101,7 @@ func init() {
 	// through to default tunnel-config-file discovery before erroring.
 }
 
-func runClient(cmd *cobra.Command, _ []string) {
+func clientConfigPath(cmd *cobra.Command) string {
 	cfgFile := clientConfigFile
 	if cfgFile == "" && !cmd.Flags().Changed("local") {
 		if defaultPath := client.DefaultTunnelConfigPath(); defaultPath != "" {
@@ -110,6 +112,14 @@ func runClient(cmd *cobra.Command, _ []string) {
 		}
 	}
 
+	if cmd.Flags().Changed("visitor-env") && (clientVisitorEnv == "" || cfgFile != "") {
+		log.Fatal().Msg("--visitor-env requires a nonempty variable name and --local without --config")
+	}
+	return cfgFile
+}
+
+func runClient(cmd *cobra.Command, _ []string) {
+	cfgFile := clientConfigPath(cmd)
 	if cfgFile != "" {
 		runClientFromConfig(cfgFile, clientCtrlPort)
 		return
@@ -178,6 +188,7 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 	}
 	resolveClientCredentials(&cfg, tokenSet)
 
+	prepareClient(&cfg)
 	c := client.NewClient(cfg)
 
 	if err := c.StartControlServer(cfg.CtrlHost, cfg.CtrlPort); err != nil {
@@ -261,6 +272,11 @@ func startClient(localPort int, serverAddr, localHost, subdomain, token string, 
 	config.CtrlPort = ctrlPort
 	resolveClientCredentials(&config, tokenExplicitlySet)
 
+	if clientVisitorEnv != "" {
+		config.Tunnels = []client.TunnelDef{{Name: "default", VisitorEnv: clientVisitorEnv, LocalPort: localPort, LocalHost: localHost, Protocol: protocol, Subdomain: subdomain, Hostname: hostname, PathPrefix: pathPrefix}}
+		config.LocalPort = 0
+	}
+	prepareClient(&config)
 	c := client.NewClient(config)
 
 	// Start inspector if enabled.
@@ -376,4 +392,10 @@ func refreshSavedCredentials(ctx context.Context, creds *auth.Credentials) *auth
 	}
 	log.Info().Str("server", creds.Server).Msg("Refreshed access token using saved refresh token")
 	return &updated
+}
+
+func prepareClient(cfg *client.Config) {
+	if err := cfg.PrepareVisitors(); err != nil {
+		log.Fatal().Err(err).Msg("Invalid visitor configuration")
+	}
 }

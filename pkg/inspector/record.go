@@ -26,6 +26,7 @@ var sensitiveHeaders = map[string]struct{}{
 	"x-amz-security-token": {},
 	"private-token":        {},
 	"x-webhook-secret":     {},
+	"x-wormhole-visitor":   {},
 }
 
 // redactedHeaderValue replaces the value of any sensitive header.

@@ -16,6 +16,7 @@ const maxCtrlRequestBodyBytes = 1 << 20 // 1 MB
 
 // TunnelInfo is the JSON representation of an active tunnel for the control API.
 type TunnelInfo struct {
+	Protected bool   `json:"protected"`
 	Name      string `json:"name"`
 	TunnelID  string `json:"tunnel_id"`
 	PublicURL string `json:"public_url"`
@@ -114,7 +115,9 @@ func (c *Client) handleCtrlCreateTunnel(w http.ResponseWriter, r *http.Request) 
 	r.Body = http.MaxBytesReader(w, r.Body, maxCtrlRequestBodyBytes)
 
 	var req createTunnelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -183,6 +186,7 @@ func (c *Client) handleCtrlDeleteTunnel(w http.ResponseWriter, r *http.Request) 
 // wire-format TunnelInfo shared by the list/create control API responses.
 func activeTunnelToInfo(at *ActiveTunnel) TunnelInfo {
 	return TunnelInfo{
+		Protected: at.Def.VisitorEnv != "",
 		Name:      at.Def.Name,
 		TunnelID:  at.TunnelID,
 		PublicURL: at.PublicURL,

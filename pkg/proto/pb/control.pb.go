@@ -104,6 +104,7 @@ const (
 	MessageType_MESSAGE_TYPE_P2P_OFFER_RESPONSE MessageType = 14
 	MessageType_MESSAGE_TYPE_P2P_CANDIDATES     MessageType = 15
 	MessageType_MESSAGE_TYPE_P2P_RESULT         MessageType = 16
+	MessageType_MESSAGE_TYPE_VISITOR_REGISTER   MessageType = 17
 )
 
 // Enum value maps for MessageType.
@@ -126,6 +127,7 @@ var (
 		14: "MESSAGE_TYPE_P2P_OFFER_RESPONSE",
 		15: "MESSAGE_TYPE_P2P_CANDIDATES",
 		16: "MESSAGE_TYPE_P2P_RESULT",
+		17: "MESSAGE_TYPE_VISITOR_REGISTER",
 	}
 	MessageType_value = map[string]int32{
 		"MESSAGE_TYPE_UNKNOWN":            0,
@@ -145,6 +147,7 @@ var (
 		"MESSAGE_TYPE_P2P_OFFER_RESPONSE": 14,
 		"MESSAGE_TYPE_P2P_CANDIDATES":     15,
 		"MESSAGE_TYPE_P2P_RESULT":         16,
+		"MESSAGE_TYPE_VISITOR_REGISTER":   17,
 	}
 )
 
@@ -363,6 +366,7 @@ type RegisterRequest struct {
 	PathPrefix string `protobuf:"bytes,5,opt,name=path_prefix,json=pathPrefix,proto3" json:"path_prefix,omitempty"`
 	// Per-tunnel forwarding capabilities, including sessions without an auth RPC.
 	Capabilities  []string `protobuf:"bytes,6,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
+	VisitorDigest []byte   `protobuf:"bytes,7,opt,name=visitor_digest,json=visitorDigest,proto3" json:"visitor_digest,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -435,6 +439,13 @@ func (x *RegisterRequest) GetPathPrefix() string {
 func (x *RegisterRequest) GetCapabilities() []string {
 	if x != nil {
 		return x.Capabilities
+	}
+	return nil
+}
+
+func (x *RegisterRequest) GetVisitorDigest() []byte {
+	if x != nil {
+		return x.VisitorDigest
 	}
 	return nil
 }
@@ -1759,7 +1770,7 @@ const file_control_proto_rawDesc = "" +
 	"\btcp_port\x18\x05 \x01(\rR\atcpPort\x12\"\n" +
 	"\fcapabilities\x18\x06 \x03(\tR\fcapabilities\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\a \x01(\tR\tsessionId\"\xdf\x01\n" +
+	"session_id\x18\a \x01(\tR\tsessionId\"\x86\x02\n" +
 	"\x0fRegisterRequest\x12\x1d\n" +
 	"\n" +
 	"local_port\x18\x01 \x01(\rR\tlocalPort\x12.\n" +
@@ -1768,7 +1779,8 @@ const file_control_proto_rawDesc = "" +
 	"\bhostname\x18\x04 \x01(\tR\bhostname\x12\x1f\n" +
 	"\vpath_prefix\x18\x05 \x01(\tR\n" +
 	"pathPrefix\x12\"\n" +
-	"\fcapabilities\x18\x06 \x03(\tR\fcapabilities\"\x99\x01\n" +
+	"\fcapabilities\x18\x06 \x03(\tR\fcapabilities\x12%\n" +
+	"\x0evisitor_digest\x18\a \x01(\fR\rvisitorDigest\"\x99\x01\n" +
 	"\x10RegisterResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1b\n" +
@@ -1873,7 +1885,7 @@ const file_control_proto_rawDesc = "" +
 	"\fPROTOCOL_TCP\x10\x03\x12\x10\n" +
 	"\fPROTOCOL_UDP\x10\x04\x12\x16\n" +
 	"\x12PROTOCOL_WEBSOCKET\x10\x05\x12\x11\n" +
-	"\rPROTOCOL_GRPC\x10\x06*\xb8\x04\n" +
+	"\rPROTOCOL_GRPC\x10\x06*\xdb\x04\n" +
 	"\vMessageType\x12\x18\n" +
 	"\x14MESSAGE_TYPE_UNKNOWN\x10\x00\x12\x1d\n" +
 	"\x19MESSAGE_TYPE_AUTH_REQUEST\x10\x01\x12\x1e\n" +
@@ -1892,7 +1904,8 @@ const file_control_proto_rawDesc = "" +
 	"\x1eMESSAGE_TYPE_P2P_OFFER_REQUEST\x10\r\x12#\n" +
 	"\x1fMESSAGE_TYPE_P2P_OFFER_RESPONSE\x10\x0e\x12\x1f\n" +
 	"\x1bMESSAGE_TYPE_P2P_CANDIDATES\x10\x0f\x12\x1b\n" +
-	"\x17MESSAGE_TYPE_P2P_RESULT\x10\x10B-Z+github.com/lucientong/wormhole/pkg/proto/pbb\x06proto3"
+	"\x17MESSAGE_TYPE_P2P_RESULT\x10\x10\x12!\n" +
+	"\x1dMESSAGE_TYPE_VISITOR_REGISTER\x10\x11B-Z+github.com/lucientong/wormhole/pkg/proto/pbb\x06proto3"
 
 var (
 	file_control_proto_rawDescOnce sync.Once

@@ -250,6 +250,7 @@ func (c *ClientSession) remoteAddr() string {
 // TunnelInfo contains information about a tunnel.
 type TunnelInfo struct {
 	streamingHTTP bool
+	visitorDigest []byte
 	ID            string
 	LocalPort     uint32
 	Protocol      proto.Protocol
@@ -1196,7 +1197,11 @@ func (s *Server) handleClientStream(client *ClientSession, stream *tunnel.Stream
 
 	// Handle message.
 	switch msg.Type {
-	case proto.MessageTypeRegisterRequest:
+	case proto.MessageTypeRegisterRequest, proto.MessageTypeVisitorRegister:
+		if !validVisitorRegistration(s.config, msg.Type, msg.RegisterRequest) {
+			writeRegisterError(stream, "invalid visitor registration or insecure listener")
+			return
+		}
 		s.handleRegister(client, stream, msg.RegisterRequest)
 	case proto.MessageTypePingRequest:
 		s.handlePing(client, stream, msg.PingRequest)
@@ -1361,6 +1366,7 @@ func (s *Server) handleRegister(client *ClientSession, stream *tunnel.Stream, re
 	}
 
 	tunnelInfo := &TunnelInfo{
+		visitorDigest: req.VisitorDigest,
 		streamingHTTP: slices.Contains(req.Capabilities, proto.HTTPStreaming),
 		ID:            tunnelID,
 		LocalPort:     req.LocalPort,

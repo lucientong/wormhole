@@ -56,10 +56,13 @@ type FileConfig struct {
 
 	// Tunnels maps tunnel names to their definitions.
 	Tunnels map[string]FileTunnelDef `yaml:"tunnels"`
+	// Separate map so older clients cannot publish these entries as public tunnels.
+	Protected map[string]FileTunnelDef `yaml:"protected_tunnels"`
 }
 
 // FileTunnelDef is the YAML schema for a single tunnel definition.
 type FileTunnelDef struct {
+	VisitorEnv string `yaml:"visitor_env"`
 	// LocalPort is the local port to expose.
 	LocalPort int `yaml:"local_port"`
 
@@ -103,6 +106,9 @@ func LoadFileConfig(path string) (*FileConfig, error) {
 		return nil, fmt.Errorf("parse config file: %w", err)
 	}
 
+	if err := fc.mergeProtected(); err != nil {
+		return nil, err
+	}
 	if err := fc.validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
@@ -191,6 +197,7 @@ func (fc *FileConfig) ToClientConfig(base Config) Config {
 		}
 		defs = append(defs, TunnelDef{
 			Name:       name,
+			VisitorEnv: t.VisitorEnv,
 			LocalPort:  t.LocalPort,
 			LocalHost:  localHost,
 			Protocol:   protocol,

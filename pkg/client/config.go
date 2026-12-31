@@ -10,6 +10,9 @@ import (
 
 // TunnelDef describes a single tunnel in multi-tunnel mode (config file).
 type TunnelDef struct {
+	// VisitorEnv names a local environment variable, never the secret itself.
+	VisitorEnv string `json:"-"`
+
 	// Name is the unique identifier for this tunnel definition.
 	Name string
 

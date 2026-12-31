@@ -3972,6 +3972,7 @@ func TestServer_Shutdown_DrainsInFlightHTTPRequest(t *testing.T) {
 
 	session := &ClientSession{
 		ID:        "slow-backend-session",
+		Tunnels:   []*TunnelInfo{{ID: "registered"}},
 		Subdomain: "slowapp",
 		Mux:       serverMux,
 		CreatedAt: time.Now(),

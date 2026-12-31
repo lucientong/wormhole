@@ -273,6 +273,12 @@ func (ps *proxyService) ctx() context.Context {
 // ServeHTTP implements http.Handler.
 func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	visitor := r.Header.Values(visitorHeader)
+	r.Header.Del(visitorHeader)
+	if _, ok := r.Trailer[visitorHeader]; ok {
+		http.Error(w, "invalid visitor trailer", http.StatusBadRequest)
+		return
+	}
 
 	// Reject requests forged with an invalid cluster-peer secret
 	// before doing anything else with them.
@@ -304,6 +310,16 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pin authorization and forwarding to the same registration, even during reload.
+	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
+	if !authorizeVisitor(w, client, tunnelID, visitor) {
+		return
+	}
+
+	ps.dispatch(w, r, client, tunnelID, start)
+}
+
+func (ps *proxyService) dispatch(w http.ResponseWriter, r *http.Request, client *ClientSession, tunnelID string, start time.Time) {
 	// Bound concurrent data-plane streams (global and per-client)
 	// before opening one for this request, so a saturated
 	// server/client fails fast with 503 instead of spawning an unbounded
@@ -320,7 +336,7 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Check if this is a WebSocket upgrade request.
 	if isWebSocketUpgrade(r) {
-		wsErr := ps.handleWebSocket(client, w, r)
+		wsErr := ps.handleWebSocket(client, w, r, tunnelID)
 		if ps.metrics != nil {
 			if wsErr != nil {
 				ps.reqWSErrorCounter.Inc()
@@ -337,7 +353,7 @@ func (ps *proxyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Forward HTTP request.
-	fwdErr := ps.forwardHTTP(client, w, r, start)
+	fwdErr := ps.forwardHTTP(client, w, r, start, tunnelID)
 	if fwdErr != nil {
 		log.Error().
 			Err(fwdErr).
@@ -416,9 +432,7 @@ func unsafeLegacyResponse(resp *http.Response) bool {
 // forwardHTTP forwards an HTTP request through the tunnel to the client,
 // reusing persistent HTTP/1.1 keep-alive streams from client's pool whenever
 // the client opts in with X-Wormhole-Stream-Keepalive: 1.
-func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter, r *http.Request, start time.Time) error {
-	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
-
+func (ps *proxyService) forwardHTTP(client *ClientSession, w http.ResponseWriter, r *http.Request, start time.Time, tunnelID string) error {
 	legacy := !client.supportsStreaming(tunnelID)
 	if legacy && legacyUnsafeSize(r.ContentLength) {
 		return errLegacyHTTP
@@ -547,7 +561,7 @@ func (s *pooledHTTPStream) exchange(req *http.Request) (*http.Response, error) {
 }
 
 // handleWebSocket upgrades the connection to WebSocket and proxies bidirectionally.
-func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWriter, r *http.Request) error {
+func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWriter, r *http.Request, tunnelID string) error {
 	// Hijack the connection.
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -555,7 +569,6 @@ func (ps *proxyService) handleWebSocket(client *ClientSession, w http.ResponseWr
 		return errors.New("websocket hijack not supported")
 	}
 
-	tunnelID := ps.resolveTunnelID(client, r.Host, r.URL.Path)
 	if !client.supportsStreaming(tunnelID) {
 		http.Error(w, errLegacyHTTP.Error(), http.StatusBadGateway)
 		return errLegacyHTTP

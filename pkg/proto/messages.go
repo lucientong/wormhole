@@ -84,6 +84,8 @@ const (
 	MessageTypeP2POfferResponse MessageType = 14
 	MessageTypeP2PCandidates    MessageType = 15
 	MessageTypeP2PResult        MessageType = 16
+	// MessageTypeVisitorRegister must never be sent as an ordinary registration.
+	MessageTypeVisitorRegister MessageType = 17
 )
 
 // AuthRequest is sent by client to authenticate with the server.
@@ -107,12 +109,13 @@ type AuthResponse struct {
 
 // RegisterRequest is sent by client to register a tunnel.
 type RegisterRequest struct {
-	Capabilities []string `json:"capabilities,omitempty"`
-	LocalPort    uint32   `json:"local_port"`
-	Protocol     Protocol `json:"protocol"`
-	Subdomain    string   `json:"subdomain,omitempty"`
-	Hostname     string   `json:"hostname,omitempty"`
-	PathPrefix   string   `json:"path_prefix,omitempty"`
+	VisitorDigest []byte   `json:"visitor_digest,omitempty"`
+	Capabilities  []string `json:"capabilities,omitempty"`
+	LocalPort     uint32   `json:"local_port"`
+	Protocol      Protocol `json:"protocol"`
+	Subdomain     string   `json:"subdomain,omitempty"`
+	Hostname      string   `json:"hostname,omitempty"`
+	PathPrefix    string   `json:"path_prefix,omitempty"`
 }
 
 // RegisterResponse is sent by server after tunnel registration.
@@ -601,12 +604,13 @@ func authResponseToProto(a *AuthResponse) *pb.AuthResponse {
 
 func registerRequestToProto(r *RegisterRequest) *pb.RegisterRequest {
 	return &pb.RegisterRequest{
-		LocalPort:    r.LocalPort,
-		Protocol:     pb.Protocol(r.Protocol),
-		Subdomain:    r.Subdomain,
-		Hostname:     r.Hostname,
-		PathPrefix:   r.PathPrefix,
-		Capabilities: r.Capabilities,
+		VisitorDigest: r.VisitorDigest,
+		LocalPort:     r.LocalPort,
+		Protocol:      pb.Protocol(r.Protocol),
+		Subdomain:     r.Subdomain,
+		Hostname:      r.Hostname,
+		PathPrefix:    r.PathPrefix,
+		Capabilities:  r.Capabilities,
 	}
 }
 
@@ -765,12 +769,13 @@ func registerRequestFromProto(r *pb.RegisterRequest) *RegisterRequest {
 		return nil
 	}
 	return &RegisterRequest{
-		LocalPort:    r.LocalPort,
-		Protocol:     Protocol(r.Protocol),
-		Subdomain:    r.Subdomain,
-		Hostname:     r.Hostname,
-		PathPrefix:   r.PathPrefix,
-		Capabilities: r.Capabilities,
+		VisitorDigest: r.VisitorDigest,
+		LocalPort:     r.LocalPort,
+		Protocol:      Protocol(r.Protocol),
+		Subdomain:     r.Subdomain,
+		Hostname:      r.Hostname,
+		PathPrefix:    r.PathPrefix,
+		Capabilities:  r.Capabilities,
 	}
 }
 
