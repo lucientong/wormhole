@@ -65,6 +65,9 @@ type Config struct {
 	// TLSCACert is the path to a custom CA certificate for verifying the server.
 	TLSCACert string
 
+	// LocalCAFile sets the trust roots for local HTTPS and WSS only.
+	LocalCAFile string
+
 	// Protocol is the tunnel protocol type (e.g. "http", "tcp", "ws", "grpc").
 	// Defaults to "http" if empty. "udp" is deliberately not supported:
 	// the server has no UDP dataplane, so use ValidateProtocolString to

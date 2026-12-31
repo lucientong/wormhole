@@ -31,7 +31,7 @@ func TestInspectorReuseBoundary(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/path", nil)
 	req.Header.Set(marker, "injected")
 	var wire bytes.Buffer
-	require.True(t, c.roundTripAndWrite(t.Context(), req, bufio.NewWriter(&wire), backend.Listener.Addr().String()))
+	require.True(t, c.roundTripAndWrite(t.Context(), req, bufio.NewWriter(&wire), backend.Listener.Addr().String(), protocolHTTP))
 	require.Contains(t, wire.String(), marker+": 1")
 	records := c.inspector.Records(1, 0)
 	require.Len(t, records, 1)

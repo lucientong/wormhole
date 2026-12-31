@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -130,6 +131,7 @@ type cappedTeeReadCloser struct {
 	mu    sync.Mutex
 	buf   bytes.Buffer
 	total int64
+	eof   atomic.Bool
 }
 
 func (c *cappedTeeReadCloser) Read(p []byte) (int, error) {
@@ -146,6 +148,9 @@ func (c *cappedTeeReadCloser) Read(p []byte) (int, error) {
 			}
 		}
 		c.mu.Unlock()
+	}
+	if errors.Is(err, io.EOF) {
+		c.eof.Store(true)
 	}
 	return n, err
 }
@@ -210,6 +215,7 @@ type Client struct {
 	// Shared outbound HTTP transport and TCP dialer for local service forwarding.
 	localDialer   *net.Dialer
 	httpTransport *http.Transport
+	localTLSError error
 
 	// Statistics, aggregated across both the relay and P2P data paths.
 	stats   Stats
@@ -249,7 +255,14 @@ func NewClient(config Config) *Client {
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	localTLS := &tls.Config{MinVersion: tls.VersionTLS12}
+	var localErr error
+	if config.LocalCAFile != "" {
+		localTLS.RootCAs, localErr = readCAPool(config.LocalCAFile)
+	}
 	httpTransport := &http.Transport{
+		TLSClientConfig:       localTLS,
+		TLSHandshakeTimeout:   5 * time.Second,
 		DialContext:           localDialer.DialContext,
 		MaxIdleConns:          512,
 		MaxIdleConnsPerHost:   256,
@@ -262,6 +275,7 @@ func NewClient(config Config) *Client {
 		config:        config,
 		localDialer:   localDialer,
 		httpTransport: httpTransport,
+		localTLSError: localErr,
 		inspector:     insp,
 		closeCh:       make(chan struct{}),
 	}
@@ -284,6 +298,9 @@ func NewClient(config Config) *Client {
 
 // Start starts the client.
 func (c *Client) Start(ctx context.Context) error {
+	if c.localTLSError != nil {
+		return fmt.Errorf("local CA: %w", c.localTLSError)
+	}
 	log.Info().
 		Str("server", c.config.ServerAddr).
 		Int("local_port", c.config.LocalPort).
@@ -327,6 +344,32 @@ func (c *Client) forwardToLocal(ctx context.Context, conn streamConn, req *proto
 
 	// Raw TCP bidirectional proxy for non-HTTP protocols.
 	c.forwardRawTCP(ctx, conn, req)
+}
+
+func (d TunnelDef) address() string {
+	host := d.LocalHost
+	if host == "" {
+		host = defaultLocalHost
+	}
+	return net.JoinHostPort(host, fmt.Sprint(d.LocalPort))
+}
+
+func (d TunnelDef) scheme() string {
+	if parseProtocol(d.Protocol) == proto.ProtocolHTTPS {
+		return protocolHTTPS
+	}
+	return protocolHTTP
+}
+
+func (c *Client) dialUpgrade(ctx context.Context, target TunnelDef) (net.Conn, error) {
+	if target.scheme() == protocolHTTPS {
+		if c.localTLSError != nil {
+			return nil, c.localTLSError
+		}
+		dialer := tls.Dialer{NetDialer: c.localDialer, Config: c.httpTransport.TLSClientConfig}
+		return dialer.DialContext(ctx, protocolTCP, target.address())
+	}
+	return c.localDialer.DialContext(ctx, protocolTCP, target.address())
 }
 
 // forwardRawTCP forwards a stream to the local service using raw TCP proxy.
@@ -426,8 +469,8 @@ func (c *Client) forwardHTTPWithInspect(ctx context.Context, stream streamConn, 
 // bodies are streamed end-to-end without truncation; when inspector capture is
 // enabled, bodies are tee-captured up to MaxBodySize with true wire sizes.
 func (c *Client) forwardHTTPStream(ctx context.Context, stream streamConn, sreq *proto.StreamRequest) {
-	localHost, localPort := c.relay.ResolveLocalAddr(sreq.TunnelID)
-	localAddr := net.JoinHostPort(localHost, fmt.Sprintf("%d", localPort))
+	target := c.relay.localTarget(sreq.TunnelID)
+	localAddr := target.address()
 
 	br := getBufReader(stream)
 	bw := getBufWriter(stream)
@@ -451,17 +494,16 @@ func (c *Client) forwardHTTPStream(ctx context.Context, stream streamConn, sreq 
 			if reqCount > 0 || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return
 			}
+			if target.scheme() == protocolHTTPS {
+				writeErrorResponse(bw, err)
+				return
+			}
 			// Parse error on first request: fall back to raw TCP with any
 			// already-buffered bytes preserved and Close() still delegated
 			// to stream.
 			log.Debug().Err(err).Msg("HTTP parse failed, falling back to raw TCP")
-			buffered := br.Buffered()
-			var peeked []byte
-			if buffered > 0 {
-				raw, _ := br.Peek(buffered)
-				peeked = make([]byte, len(raw))
-				copy(peeked, raw)
-			}
+			raw, _ := br.Peek(br.Buffered())
+			peeked := bytes.Clone(raw)
 			releaseBufs()
 			if len(peeked) > 0 {
 				combined := &peekedReadCloser{
@@ -482,22 +524,21 @@ func (c *Client) forwardHTTPStream(ctx context.Context, stream streamConn, sreq 
 		}
 
 		// WebSocket / Upgrade passthrough: dial local TCP directly, forward
-		// the upgrade request verbatim, and hand off to raw bidirectional proxy
+		// the upgrade request, and hand off to raw bidirectional proxy
 		// without setting X-Wormhole-Stream-Keepalive.
 		if isUpgradeRequest(httpReq) {
-			buffered := br.Buffered()
-			var peeked []byte
-			if buffered > 0 {
-				raw, _ := br.Peek(buffered)
-				peeked = make([]byte, len(raw))
-				copy(peeked, raw)
+			if httpReq.Body != http.NoBody {
+				writeErrorResponse(bw, errors.New("upgrade request body not supported"))
+				return
 			}
+			raw, _ := br.Peek(br.Buffered())
+			peeked := bytes.Clone(raw)
 			releaseBufs()
-			c.forwardUpgradeRequest(ctx, httpReq, peeked, stream, localAddr)
+			c.forwardUpgradeRequest(ctx, httpReq, peeked, stream, target)
 			return
 		}
 
-		reusable := c.roundTripAndWrite(ctx, httpReq, bw, localAddr)
+		reusable := c.roundTripAndWrite(ctx, httpReq, bw, localAddr, target.scheme())
 		_ = httpReq.Body.Close()
 		if !reusable {
 			return
@@ -508,16 +549,20 @@ func (c *Client) forwardHTTPStream(ctx context.Context, stream streamConn, sreq 
 // forwardUpgradeRequest dials the local service directly, writes the HTTP
 // upgrade request (plus any already-buffered bytes from the tunnel stream),
 // and hands off to raw bidirectional proxying.
-func (c *Client) forwardUpgradeRequest(ctx context.Context, httpReq *http.Request, peeked []byte, stream streamConn, localAddr string) {
+func (c *Client) forwardUpgradeRequest(ctx context.Context, httpReq *http.Request, peeked []byte, stream streamConn, target TunnelDef) {
+	localAddr := target.address()
+	httpReq.Header.Del("X-Wormhole-Stream-Keepalive")
 	defer httpReq.Body.Close()
 
-	localConn, err := c.localDialer.DialContext(ctx, protocolTCP, localAddr)
+	localConn, err := c.dialUpgrade(ctx, target)
 	if err != nil {
 		log.Error().Err(err).Str("addr", localAddr).Msg("Connect to local failed for upgrade request")
+		writeErrorResponse(bufio.NewWriter(stream), err)
 		return
 	}
 
 	if err := httpReq.Write(localConn); err != nil {
+		writeErrorResponse(bufio.NewWriter(stream), err)
 		log.Debug().Err(err).Str("addr", localAddr).Msg("Write upgrade request to local failed")
 		_ = localConn.Close()
 		return
@@ -536,9 +581,13 @@ func (c *Client) forwardUpgradeRequest(ctx context.Context, httpReq *http.Reques
 // roundTripAndWrite executes a single HTTP/1.1 request against localAddr via
 // the shared pooled transport and writes the response to bw. It returns true
 // when the tunnel stream is safe to reuse for the next HTTP/1.1 request.
-func (c *Client) roundTripAndWrite(ctx context.Context, httpReq *http.Request, bw *bufio.Writer, localAddr string) bool {
+func (c *Client) roundTripAndWrite(ctx context.Context, httpReq *http.Request, bw *bufio.Writer, localAddr, scheme string) bool {
 	httpReq.Header.Del("X-Wormhole-Stream-Keepalive")
-	httpReq.URL.Scheme = protocolHTTP
+	if scheme == protocolHTTPS && c.localTLSError != nil {
+		writeErrorResponse(bw, c.localTLSError)
+		return false
+	}
+	httpReq.URL.Scheme = scheme
 	httpReq.URL.Host = localAddr
 	httpReq.RequestURI = "" // Must clear for http.Transport.
 	httpReq = httpReq.WithContext(ctx)
@@ -660,18 +709,10 @@ func (c *Client) roundTripWithInspect(httpReq *http.Request, bw *bufio.Writer, l
 	}
 
 	resp, roundTripErr := c.httpTransport.RoundTrip(httpReq)
-	var reqBody []byte
-	var reqTotal int64
-	if reqCapture != nil {
-		reqBody, reqTotal = reqCapture.captured()
-		if reqTotal > 0 {
-			c.addBytesIn(uint64(reqTotal)) // #nosec G115
-		}
-	}
 	if roundTripErr != nil {
 		log.Error().Err(roundTripErr).Str("addr", localAddr).Msg("Local service request failed")
 		writeErrorResponse(bw, roundTripErr)
-		c.inspector.Capture(httpReq, reqBody, nil, nil, time.Since(start), roundTripErr)
+		c.captureExchange(httpReq, reqCapture, nil, nil, 0, start, roundTripErr)
 		return false
 	}
 	defer resp.Body.Close()
@@ -698,11 +739,13 @@ func (c *Client) roundTripWithInspect(httpReq *http.Request, bw *bufio.Writer, l
 		dst = &flushingWriter{bw: bw}
 	}
 
-	if writeErr := resp.Write(dst); writeErr != nil {
+	writeErr := resp.Write(dst)
+	if writeErr != nil {
 		log.Debug().Err(writeErr).Msg("Failed to write response to stream")
 		reusable = false
 	}
-	if flushErr := bw.Flush(); flushErr != nil {
+	flushErr := bw.Flush()
+	if flushErr != nil {
 		log.Debug().Err(flushErr).Msg("Failed to flush response to stream")
 		reusable = false
 	}
@@ -718,8 +761,28 @@ func (c *Client) roundTripWithInspect(httpReq *http.Request, bw *bufio.Writer, l
 
 	// The negotiated marker belongs to the tunnel wire only.
 	resp.Header.Del("X-Wormhole-Stream-Keepalive")
-	c.inspector.Capture(httpReq, reqBody, resp, respBody, time.Since(start), nil)
+	c.captureExchange(httpReq, reqCapture, resp, respBody, respTotal, start, errors.Join(writeErr, flushErr))
 	return reusable
+}
+
+// RoundTrip can return headers while the upload is still in progress.
+// Snapshot the request only after forwarding the response.
+func (c *Client) captureExchange(req *http.Request, reqCapture *cappedTeeReadCloser, resp *http.Response, body []byte, total int64, start time.Time, err error) {
+	var reqBody []byte
+	var reqTotal int64
+	var complete bool
+	if reqCapture != nil {
+		complete = reqCapture.eof.Load()
+		reqBody, reqTotal = reqCapture.captured()
+		if reqTotal > 0 {
+			c.addBytesIn(uint64(reqTotal)) // #nosec G115
+		}
+	}
+
+	if req.ContentLength > reqTotal || (req.ContentLength < 0 && !complete) {
+		err = errors.Join(err, errors.New("incomplete request body"))
+	}
+	c.inspector.CaptureWithSizes(req, reqBody, reqTotal, resp, body, total, time.Since(start), err)
 }
 
 func responseHasNoBody(method string, statusCode int) bool {
@@ -926,20 +989,20 @@ func (c *Client) replayInspectorRecord(ctx context.Context, rec *inspector.Recor
 		return 0, fmt.Errorf("nil record")
 	}
 
-	localHost, localPort := c.resolveLocalAddrForHost(rec.Host)
-	localAddr := net.JoinHostPort(localHost, fmt.Sprintf("%d", localPort))
-
-	pathAndQuery := rec.Path
-	if parsed, err := url.Parse(rec.URL); err == nil {
-		if pq := parsed.RequestURI(); pq != "" {
-			pathAndQuery = pq
-		}
+	if rec.Error != "" {
+		return 0, errors.New("cannot replay an incomplete exchange")
 	}
-	if pathAndQuery == "" {
-		pathAndQuery = "/"
+	if rec.BodySize != int64(len(rec.Body)) {
+		return 0, errors.New("cannot replay a truncated request body")
 	}
-	targetURL := "http://" + localAddr + pathAndQuery
-
+	target := c.resolveLocalTargetForHost(rec.Host)
+	if c.localTLSError != nil {
+		return 0, c.localTLSError
+	}
+	targetURL, err := replayURL(rec, target)
+	if err != nil {
+		return 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, rec.Method, targetURL, strings.NewReader(rec.Body))
 	if err != nil {
 		return 0, fmt.Errorf("build replay request: %w", err)
@@ -963,37 +1026,41 @@ func (c *Client) replayInspectorRecord(ctx context.Context, rec *inspector.Recor
 		return 0, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode, nil
+	_, err = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, err
 }
 
-// resolveLocalAddrForHost resolves a local backend address using the request's
-// Host header (matching active tunnel hostnames/subdomains in multi-tunnel
-// mode), falling back to the primary local service address.
-func (c *Client) resolveLocalAddrForHost(host string) (string, int) {
-	if host != "" {
-		cleanHost := strings.ToLower(host)
-		if h, _, err := net.SplitHostPort(cleanHost); err == nil {
-			cleanHost = h
-		}
-		for _, at := range c.relay.ListActiveTunnels() {
-			if at.Def.Hostname != "" && strings.EqualFold(at.Def.Hostname, cleanHost) {
-				lh := at.Def.LocalHost
-				if lh == "" {
-					lh = defaultLocalHost
-				}
-				return lh, at.Def.LocalPort
-			}
-			if at.Def.Subdomain != "" && strings.HasPrefix(cleanHost, strings.ToLower(at.Def.Subdomain)+".") {
-				lh := at.Def.LocalHost
-				if lh == "" {
-					lh = defaultLocalHost
-				}
-				return lh, at.Def.LocalPort
-			}
+// Never let a captured URL choose a new origin or silently downgrade TLS
+// after a tunnel is replaced.
+func replayURL(rec *inspector.Record, target TunnelDef) (string, error) {
+	u, err := url.Parse(rec.URL)
+	if err != nil {
+		return "", err
+	}
+	if u.IsAbs() && (u.Scheme != target.scheme() || u.Host != target.address()) {
+		return "", errors.New("local replay target changed")
+	}
+	path := u.RequestURI()
+	if rec.URL == "" && rec.Path != "" {
+		path = rec.Path
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", errors.New("invalid replay path")
+	}
+	return target.scheme() + "://" + target.address() + path, nil
+}
+
+func (c *Client) resolveLocalTargetForHost(host string) TunnelDef {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	for _, at := range c.relay.ListActiveTunnels() {
+		if at.Def.Hostname != "" && strings.EqualFold(at.Def.Hostname, host) ||
+			at.Def.Subdomain != "" && strings.HasPrefix(strings.ToLower(host), strings.ToLower(at.Def.Subdomain)+".") {
+			return at.Def
 		}
 	}
-	return c.relay.ResolveLocalAddr("")
+	return c.relay.localTarget("")
 }
 
 // GetInspector returns the inspector instance.
@@ -1011,7 +1078,7 @@ func parseProtocol(s string) proto.Protocol {
 	switch strings.ToLower(s) {
 	case protocolHTTP, "":
 		return proto.ProtocolHTTP
-	case protocolHTTPS:
+	case protocolHTTPS, "wss":
 		return proto.ProtocolHTTPS
 	case protocolTCP:
 		return proto.ProtocolTCP
@@ -1030,7 +1097,7 @@ func parseProtocol(s string) proto.Protocol {
 // silently register the tunnel as if it were HTTP, which is broken and
 // misleading rather than merely unsupported. Once the server implements a
 // real UDP tunnel path, add it back here alongside the server-side work.
-var validProtocolStrings = []string{protocolHTTP, protocolHTTPS, protocolTCP, "ws", protocolWebSocket, protocolGRPC}
+var validProtocolStrings = []string{protocolHTTP, protocolHTTPS, protocolTCP, "ws", "wss", protocolWebSocket, protocolGRPC}
 
 // ValidateProtocolString returns an error if s isn't empty and isn't one of
 // validProtocolStrings — in particular, it rejects "udp" with a specific,
