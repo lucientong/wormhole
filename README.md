@@ -45,6 +45,8 @@ awk -v f="$file" '$2 == f { print $1 "  " f }' checksums.txt | sha256sum -c - &&
 
 Linux and macOS archives support x86_64 and arm64. Windows ships an x86_64 ZIP. For DEB/RPM read the [systemd path note](#systemd) first. Homebrew follows the tap's current version (`brew install lucientong/tap/wormhole`). The Docker image `lucientong/wormhole:0.8.2` arrives separately after the release job succeeds.
 
+The release archives and Linux packages embed the release version. The Docker build currently uses the default binary version (`dev`). Verify the image tag and digest. A plain `go install` also omits the release linker flags.
+
 To build the full Inspector UI from the release source use Go 1.26.12, Node.js 20 and Make. `go install github.com/lucientong/wormhole/cmd/wormhole@v0.8.2` uses the fallback UI.
 
 ```sh

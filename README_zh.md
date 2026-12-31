@@ -45,6 +45,8 @@ awk -v f="$file" '$2 == f { print $1 "  " f }' checksums.txt | sha256sum -c - &&
 
 Linux、macOS 提供 x86_64 和 arm64 归档，Windows 提供 x86_64 ZIP。使用 DEB/RPM 前请看 [systemd 路径说明](#systemd)。Homebrew 安装当前 tap 版本（`brew install lucientong/tap/wormhole`）。Docker 镜像 `lucientong/wormhole:0.8.2` 在发布作业成功后单独推送。
 
+正式归档和 Linux 软件包内嵌发布版本号。Docker 构建目前使用程序的默认版本号（`dev`），请核对镜像标签和摘要。直接执行 `go install` 也不会注入发布时的链接参数。
+
 从版本源码构建完整 Inspector 界面需要 Go 1.26.12、Node.js 20 和 Make。`go install github.com/lucientong/wormhole/cmd/wormhole@v0.8.2` 使用内置简版界面。
 
 ```sh
