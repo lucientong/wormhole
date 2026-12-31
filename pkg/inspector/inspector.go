@@ -61,10 +61,11 @@ func New(config Config) *Inspector {
 
 // Capture records a request/response pair.
 func (i *Inspector) Capture(req *http.Request, reqBody []byte, resp *http.Response, respBody []byte, duration time.Duration, err error) *Record {
-	return i.captureWithSizes(req, reqBody, int64(len(reqBody)), resp, respBody, int64(len(respBody)), duration, err)
+	return i.CaptureWithSizes(req, reqBody, int64(len(reqBody)), resp, respBody, int64(len(respBody)), duration, err)
 }
 
-func (i *Inspector) captureWithSizes(req *http.Request, reqBody []byte, reqTotalSize int64, resp *http.Response, respBody []byte, respTotalSize int64, duration time.Duration, err error) *Record {
+// CaptureWithSizes records bounded body previews and the byte counts observed while forwarding.
+func (i *Inspector) CaptureWithSizes(req *http.Request, reqBody []byte, reqTotalSize int64, resp *http.Response, respBody []byte, respTotalSize int64, duration time.Duration, err error) *Record {
 	if !i.IsEnabled() {
 		return nil
 	}
@@ -261,7 +262,7 @@ func (i *Inspector) Wrap(next http.Handler) http.Handler {
 			Header:     rw.Header(),
 		}
 
-		i.captureWithSizes(r, reqBody, reqTotalSize, resp, rw.body.Bytes(), rw.bodySize, duration, nil)
+		i.CaptureWithSizes(r, reqBody, reqTotalSize, resp, rw.body.Bytes(), rw.bodySize, duration, nil)
 	})
 }
 

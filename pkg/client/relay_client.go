@@ -324,13 +324,9 @@ func (r *relayClient) buildTLSConfig() (*tls.Config, error) {
 
 	// Load custom CA certificate if specified.
 	if r.config.TLSCACert != "" {
-		caCert, err := os.ReadFile(r.config.TLSCACert) // #nosec G304 -- path from CLI flag, not untrusted input
+		pool, err := readCAPool(r.config.TLSCACert)
 		if err != nil {
-			return nil, fmt.Errorf("read CA certificate: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caCert) {
-			return nil, fmt.Errorf("failed to parse CA certificate from %s", r.config.TLSCACert)
+			return nil, err
 		}
 		tlsConfig.RootCAs = pool
 	}
@@ -344,6 +340,18 @@ func (r *relayClient) buildTLSConfig() (*tls.Config, error) {
 	tlsConfig.ServerName = host
 
 	return tlsConfig, nil
+}
+
+func readCAPool(path string) (*x509.CertPool, error) {
+	caCert, err := os.ReadFile(path) // #nosec G304 -- path from CLI flag, not untrusted input
+	if err != nil {
+		return nil, fmt.Errorf("read CA certificate: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caCert) {
+		return nil, fmt.Errorf("failed to parse CA certificate from %s", path)
+	}
+	return pool, nil
 }
 
 // ServerSupports reports whether the server advertised the given
@@ -583,6 +591,7 @@ func (r *relayClient) registerTunnel(ctx context.Context) error {
 
 	p := parseProtocol(r.config.Protocol)
 	req := proto.NewRegisterRequest(uint32(r.config.LocalPort), p, subdomain, r.config.Hostname, r.config.PathPrefix) // #nosec G115
+	req.RegisterRequest.Capabilities = []string{proto.HTTPStreaming, proto.VerifiedHTTPS}
 
 	msg, err := r.doControlRPC(ctx, defaultControlRPCTimeout, req)
 	if err != nil {
@@ -704,6 +713,7 @@ func (r *relayClient) registerOneTunnel(ctx context.Context, def TunnelDef) (*Ac
 
 	p := parseProtocol(def.Protocol)
 	req := proto.NewRegisterRequest(uint32(def.LocalPort), p, def.Subdomain, def.Hostname, def.PathPrefix) // #nosec G115
+	req.RegisterRequest.Capabilities = []string{proto.HTTPStreaming, proto.VerifiedHTTPS}
 
 	msg, err := r.doControlRPC(ctx, defaultControlRPCTimeout, req)
 	if err != nil {
@@ -1171,38 +1181,31 @@ func (r *relayClient) handleStream(ctx context.Context, stream *tunnel.Stream) {
 // should be forwarded to. Single-tunnel mode uses a lock-free fast path;
 // multi-tunnel mode performs an O(1) lookup in activeTunnelsByID.
 func (r *relayClient) ResolveLocalAddr(tunnelID string) (host string, port int) {
+	def := r.localTarget(tunnelID)
+	return def.LocalHost, def.LocalPort
+}
+
+// Read the endpoint and its protocol under the same lock across reloads.
+func (r *relayClient) localTarget(tunnelID string) TunnelDef {
+	def := TunnelDef{LocalHost: r.config.LocalHost, LocalPort: r.config.LocalPort, Protocol: r.config.Protocol}
 	if tunnelID != "" && !r.singleTunnelMode.Load() {
 		r.activeTunnelsMu.RLock()
-		if at, ok := r.activeTunnelsByID[tunnelID]; ok {
-			host, port = at.Def.LocalHost, at.Def.LocalPort
-			r.activeTunnelsMu.RUnlock()
-			if host == "" {
-				host = defaultLocalHost
-			}
-			return host, port
-		}
-		// Fallback scan only if a caller mutated activeTunnels directly
-		// without going through registerAllTunnels/CreateTunnel/ReloadTunnels.
-		if len(r.activeTunnelsByID) != len(r.activeTunnels) {
+		if at := r.activeTunnelsByID[tunnelID]; at != nil {
+			def = at.Def
+		} else if len(r.activeTunnelsByID) != len(r.activeTunnels) {
 			for _, at := range r.activeTunnels {
 				if at.TunnelID == tunnelID {
-					host, port = at.Def.LocalHost, at.Def.LocalPort
-					r.activeTunnelsMu.RUnlock()
-					if host == "" {
-						host = defaultLocalHost
-					}
-					return host, port
+					def = at.Def
+					break
 				}
 			}
 		}
 		r.activeTunnelsMu.RUnlock()
 	}
-
-	host = r.config.LocalHost
-	if host == "" {
-		host = defaultLocalHost
+	if def.LocalHost == "" {
+		def.LocalHost = defaultLocalHost
 	}
-	return host, r.config.LocalPort
+	return def
 }
 
 // maxConsecutiveHeartbeatFailures is the number of consecutive failed

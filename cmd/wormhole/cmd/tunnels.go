@@ -97,7 +97,7 @@ func init() {
 
 	tunnelsCreateCmd.Flags().IntVarP(&tunnelsCreateLocalPort, "local", "l", 0, "Local port to expose (required)")
 	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateLocalHost, "local-host", "127.0.0.1", "Local host to forward to")
-	tunnelsCreateCmd.Flags().StringVarP(&tunnelsCreateProtocol, "protocol", "P", "http", "Tunnel protocol: http, https, tcp, ws, grpc")
+	tunnelsCreateCmd.Flags().StringVarP(&tunnelsCreateProtocol, "protocol", "P", "http", "Tunnel protocol: http, https, tcp, ws, wss, grpc")
 	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateSubdomain, "subdomain", "", "Request a specific subdomain")
 	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreateHostname, "hostname", "", "Custom hostname for routing")
 	tunnelsCreateCmd.Flags().StringVar(&tunnelsCreatePathPrefix, "path-prefix", "", "Path-based routing prefix")

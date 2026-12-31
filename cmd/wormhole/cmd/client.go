@@ -41,6 +41,7 @@ var (
 	clientTLS           bool
 	clientTLSInsecure   bool
 	clientTLSCA         string
+	clientLocalCA       string
 	clientProtocol      string
 	clientHostname      string
 	clientPathPrefix    string
@@ -87,7 +88,8 @@ func init() {
 	clientCmd.Flags().BoolVar(&clientTLS, "tls", false, "Enable TLS for server connection")
 	clientCmd.Flags().BoolVar(&clientTLSInsecure, "tls-insecure", false, "Skip TLS certificate verification (dev only)")
 	clientCmd.Flags().StringVar(&clientTLSCA, "tls-ca", "", "Path to custom CA certificate for TLS verification")
-	clientCmd.Flags().StringVarP(&clientProtocol, "protocol", "P", "http", "Tunnel protocol: http, https, tcp, ws, grpc")
+	clientCmd.Flags().StringVar(&clientLocalCA, "local-ca", "", "PEM trust roots for local HTTPS/WSS only (default: system roots)")
+	clientCmd.Flags().StringVarP(&clientProtocol, "protocol", "P", "http", "Tunnel protocol: http, https, tcp, ws, wss, grpc")
 	clientCmd.Flags().StringVar(&clientHostname, "hostname", "", "Custom hostname for routing")
 	clientCmd.Flags().StringVar(&clientPathPrefix, "path-prefix", "", "Path-based routing prefix")
 	clientCmd.Flags().StringVarP(&clientConfigFile, "config", "c", "", "Path to YAML config file (enables multi-tunnel mode)")
@@ -153,6 +155,7 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 	}
 
 	cfg := fc.ToClientConfig(client.DefaultConfig())
+	cfg.LocalCAFile = clientLocalCA
 	if fc.Server == "" {
 		if env := os.Getenv("WORMHOLE_SERVER"); env != "" {
 			cfg.ServerAddr = env
@@ -251,6 +254,7 @@ func startClient(localPort int, serverAddr, localHost, subdomain, token string, 
 	config.TLSEnabled = tlsEnabled
 	config.TLSInsecure = tlsInsecure
 	config.TLSCACert = tlsCA
+	config.LocalCAFile = clientLocalCA
 	config.Protocol = protocol
 	config.Hostname = hostname
 	config.PathPrefix = pathPrefix
