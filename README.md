@@ -300,6 +300,40 @@ For a TLS-only local service, run `wormhole client --local 8443 --local-host loc
 
 Upgrade clients first. With a v0.8.1 client, the new server rejects HTTPS registration, WebSocket upgrades, and bodies over 256 KiB or of unknown length. These clients can silently truncate uploads and downloads. A 502 on a response can occur after the service has processed the request. Check the result before retrying a write. Inspector replay requires a complete request body and the original local target.
 
+### Visitor access and local JSON commands
+
+For an HTTP or WebSocket tunnel, set `HOOK_VISITOR` in the client environment to a separate random secret (for example, 32 random bytes encoded as hex). Use 32–256 printable ASCII characters without spaces. Pass only the environment variable name to the CLI. Start a loopback relay first.
+
+```sh
+wormhole client --server 127.0.0.1:7000 --local 8080 --subdomain hook \
+  --visitor-env HOOK_VISITOR --ctrl-port 7010 --inspector 4040 --json
+```
+
+Send the value in `X-Wormhole-Visitor` on every HTTP request or WS upgrade. The relay checks it before forwarding and removes the header. Missing, invalid or duplicate credentials return 401. Application `Authorization` and publisher `--token` / `--require-auth` are independent. Use a WS client that supports custom headers. Never put this secret in a URL.
+
+Read the newline-delimited `ready` event on stdout after each connection. It includes `tunnels` and the enabled `control` and `inspector` URLs. Logs go to stderr. Use the record ID from the list as `ID` in another shell. Replay sends the request again, which can repeat side effects. Incomplete requests and failed exchanges are rejected. Redacted headers are omitted. Deleting the tunnel leaves the process running until interrupted.
+
+```sh
+wormhole tunnels list --json
+wormhole inspect list --port 4040 --json
+wormhole inspect get "$ID" --port 4040 --json
+wormhole inspect replay "$ID" --port 4040 --json
+wormhole tunnels delete default --json
+```
+
+Control and Inspector are local, unauthenticated APIs. Keep them on a trusted machine and never expose them through a tunnel. JSON and visitor modes use relay forwarding and IPv4 loopback management. `tunnels create --json` creates an **unprotected** temporary tunnel. For protection use the startup flag or the separate YAML map below. Select another environment variable and send SIGHUP to rotate the credential for new requests. Existing upgraded connections stay open.
+
+```yaml
+server: 127.0.0.1:7000
+protected_tunnels:
+  hook:
+    local_port: 8080
+    subdomain: hook
+    visitor_env: HOOK_VISITOR
+```
+
+Use an updated single-node server and client. Outside numeric loopback listeners, both relay listeners require TLS. Use verified `--tls` for publishing and HTTPS/WSS for visits. Older servers cannot register protected tunnels. Older clients cannot publish entries in this separate map. Ordinary `tunnels` entries remain public, so remove any duplicate public route before migrating.
+
 ### `wormhole connect` Options
 
 `wormhole connect <target-subdomain>` reaches another `wormhole client`'s exposed service directly over P2P, entirely bypassing the server relay. It doesn't register a tunnel of its own — it just opens a local listener and forwards accepted connections straight to the peer over the hole-punched UDP channel. Since there is no relay fallback in this mode, a failed hole punch (e.g. incompatible NAT types) fails the command outright.
