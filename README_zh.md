@@ -281,6 +281,40 @@ wormhole server -c server.yml
 
 请先升级客户端。v0.8.1 客户端可能静默截断上传和下载。新服务端会拒绝这类客户端的 HTTPS 注册、WebSocket 升级，以及长度未知或超过 256 KiB 的正文。若因响应过大收到 502，本地服务可能已经处理请求，重试写入前请核对结果。Inspector 仅允许向原本地目标回放正文完整的请求。
 
+### 访客保护与本机 JSON 命令
+
+先启动回环中继。在客户端环境中给 `HOOK_VISITOR` 设置独立随机密钥，例如将 32 个随机字节编码为十六进制。密钥应为 32–256 个不含空格的可打印 ASCII 字符。命令行只传环境变量名。
+
+```sh
+wormhole client --server 127.0.0.1:7000 --local 8080 --subdomain hook \
+  --visitor-env HOOK_VISITOR --ctrl-port 7010 --inspector 4040 --json
+```
+
+每个 HTTP 请求或 WS 升级请求都用 `X-Wormhole-Visitor` 携带访客密钥。中继在转发前校验并移除此头，缺失、错误或重复均返回 401。应用的 `Authorization` 与发布端的 `--token`、`--require-auth` 分别独立。WS 客户端需支持自定义请求头，切勿把密钥放入 URL。
+
+每次连接成功后从标准输出读取一行 `ready` JSON，包含 `tunnels` 和已启用的 `control`、`inspector` 地址。日志写入标准错误。在另一终端中将列表里的记录 ID 赋给 `ID`。回放可能重复写入，本机只接受请求正文完整且传输未报错的记录，并跳过已脱敏的请求头。删除最后一条隧道后客户端仍运行，按 Ctrl+C 退出。
+
+```sh
+wormhole tunnels list --json
+wormhole inspect list --port 4040 --json
+wormhole inspect get "$ID" --port 4040 --json
+wormhole inspect replay "$ID" --port 4040 --json
+wormhole tunnels delete default --json
+```
+
+Control 与 Inspector 是免鉴权本机接口，只能在可信机器使用，勿通过隧道公开。JSON 和访客模式使用中继转发，管理接口只绑定 IPv4 回环。`tunnels create --json` 创建的是**不受保护**的临时隧道。需要保护时用启动参数，或使用以下独立 YAML 配置。更换环境变量名并发送 SIGHUP 可为新请求轮换凭据，已升级连接不受影响。
+
+```yaml
+server: 127.0.0.1:7000
+protected_tunnels:
+  hook:
+    local_port: 8080
+    subdomain: hook
+    visitor_env: HOOK_VISITOR
+```
+
+请同时升级客户端与单节点服务端。除数字回环监听外，中继两端口均须开启 TLS。发布者使用校验证书的 `--tls`，访客使用 HTTPS/WSS。旧服务端无法注册受保护隧道，旧客户端不会发布独立配置段中的条目。普通 `tunnels` 条目仍公开，迁移前须移除重复的公开路由。
+
 ### `wormhole connect` 选项
 
 `wormhole connect <对方子域名>` 直接通过 P2P 连接另一个 `wormhole client` 暴露的服务，完全绕过服务器中继。它不会像 `wormhole client` 那样注册自己的隧道，只是打开一个本地监听，把接受到的连接直接转发给对端（经过打洞后的加密 UDP 通道）。由于该模式没有中继兜底，一旦打洞失败（例如双方 NAT 类型不兼容），命令会直接失败退出。

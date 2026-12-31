@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"strconv"
@@ -15,6 +17,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
+
+const localIPv4 = "127.0.0.1"
 
 // envTLS parses WORMHOLE_TLS if present and non-empty.
 func envTLS() (val, ok bool) {
@@ -47,6 +51,8 @@ var (
 	clientPathPrefix    string
 	clientConfigFile    string
 	clientCtrlPort      int
+	clientVisitorEnv    string
+	clientJSON          bool
 )
 
 // clientCmd represents the client command.
@@ -77,13 +83,15 @@ Examples:
 }
 
 func init() {
+	clientCmd.Flags().BoolVar(&clientJSON, "json", false, "Emit JSON readiness events on stdout (relay mode)")
+	clientCmd.Flags().StringVar(&clientVisitorEnv, "visitor-env", "", "Name of environment variable holding a separate visitor secret (HTTP/WS)")
 	clientCmd.Flags().StringVarP(&clientServer, "server", "s", "localhost:7000", "Server address to connect to")
 	clientCmd.Flags().IntVarP(&clientLocalPort, "local", "l", 0, "Local port to expose")
-	clientCmd.Flags().StringVar(&clientLocalHost, "local-host", "127.0.0.1", "Local host to forward to")
+	clientCmd.Flags().StringVar(&clientLocalHost, "local-host", localIPv4, "Local host to forward to")
 	clientCmd.Flags().StringVar(&clientSubdomain, "subdomain", "", "Request a specific subdomain")
 	clientCmd.Flags().StringVarP(&clientToken, "token", "t", "", "Team token for authentication")
 	clientCmd.Flags().IntVar(&clientInspectorPort, "inspector", 0, "Port for traffic inspector UI (0 to disable)")
-	clientCmd.Flags().StringVar(&clientInspectorHost, "inspector-host", "127.0.0.1", "Host for inspector UI (default: 127.0.0.1)")
+	clientCmd.Flags().StringVar(&clientInspectorHost, "inspector-host", localIPv4, "Host for inspector UI (default: 127.0.0.1)")
 	clientCmd.Flags().BoolVar(&clientP2PEnabled, "p2p", true, "Enable P2P direct connection when possible")
 	clientCmd.Flags().BoolVar(&clientTLS, "tls", false, "Enable TLS for server connection")
 	clientCmd.Flags().BoolVar(&clientTLSInsecure, "tls-insecure", false, "Skip TLS certificate verification (dev only)")
@@ -99,7 +107,7 @@ func init() {
 	// through to default tunnel-config-file discovery before erroring.
 }
 
-func runClient(cmd *cobra.Command, _ []string) {
+func clientConfigPath(cmd *cobra.Command) string {
 	cfgFile := clientConfigFile
 	if cfgFile == "" && !cmd.Flags().Changed("local") {
 		if defaultPath := client.DefaultTunnelConfigPath(); defaultPath != "" {
@@ -110,6 +118,14 @@ func runClient(cmd *cobra.Command, _ []string) {
 		}
 	}
 
+	if cmd.Flags().Changed("visitor-env") && (clientVisitorEnv == "" || cfgFile != "") {
+		log.Fatal().Msg("--visitor-env requires a nonempty variable name and --local without --config")
+	}
+	return cfgFile
+}
+
+func runClient(cmd *cobra.Command, _ []string) {
+	cfgFile := clientConfigPath(cmd)
 	if cfgFile != "" {
 		runClientFromConfig(cfgFile, clientCtrlPort)
 		return
@@ -156,6 +172,8 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 
 	cfg := fc.ToClientConfig(client.DefaultConfig())
 	cfg.LocalCAFile = clientLocalCA
+	cfg.InspectorHost = clientInspectorHost
+	cfg.InspectorPort = clientInspectorPort
 	if fc.Server == "" {
 		if env := os.Getenv("WORMHOLE_SERVER"); env != "" {
 			cfg.ServerAddr = env
@@ -178,11 +196,7 @@ func runClientFromConfig(cfgPath string, ctrlPort int) {
 	}
 	resolveClientCredentials(&cfg, tokenSet)
 
-	c := client.NewClient(cfg)
-
-	if err := c.StartControlServer(cfg.CtrlHost, cfg.CtrlPort); err != nil {
-		log.Fatal().Err(err).Msg("Failed to start control server")
-	}
+	c := newLocalClient(&cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -261,17 +275,15 @@ func startClient(localPort int, serverAddr, localHost, subdomain, token string, 
 	config.CtrlPort = ctrlPort
 	resolveClientCredentials(&config, tokenExplicitlySet)
 
-	c := client.NewClient(config)
-
-	// Start inspector if enabled.
-	if err := c.StartInspector(config.InspectorPort); err != nil {
-		log.Fatal().Err(err).Msg("Failed to start inspector")
+	if clientVisitorEnv != "" || clientJSON {
+		config.Tunnels = []client.TunnelDef{{
+			Name: "default", VisitorEnv: clientVisitorEnv,
+			LocalPort: localPort, LocalHost: localHost, Protocol: protocol,
+			Subdomain: subdomain, Hostname: hostname, PathPrefix: pathPrefix,
+		}}
+		config.LocalPort = 0
 	}
-
-	// Start control server if enabled.
-	if err := c.StartControlServer(config.CtrlHost, config.CtrlPort); err != nil {
-		log.Fatal().Err(err).Msg("Failed to start control server")
-	}
+	c := newLocalClient(&config)
 
 	// Handle shutdown signals.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -376,4 +388,47 @@ func refreshSavedCredentials(ctx context.Context, creds *auth.Credentials) *auth
 	}
 	log.Info().Str("server", creds.Server).Msg("Refreshed access token using saved refresh token")
 	return &updated
+}
+
+func newLocalClient(cfg *client.Config) *client.Client {
+	if clientJSON {
+		cfg.P2PEnabled = false
+		cfg.OnReady = func(infos []client.TunnelInfo) {
+			event := map[string]any{"event": "ready", "tunnels": infos}
+			if cfg.CtrlPort > 0 {
+				event["control"] = fmt.Sprintf("http://127.0.0.1:%d", cfg.CtrlPort)
+			}
+			if cfg.InspectorPort > 0 {
+				event["inspector"] = fmt.Sprintf("http://127.0.0.1:%d", cfg.InspectorPort)
+			}
+			if err := json.NewEncoder(os.Stdout).Encode(event); err != nil {
+				log.Error().Err(err).Msg("Write readiness event")
+			}
+		}
+	}
+	for _, d := range cfg.Tunnels {
+		if clientJSON || d.VisitorEnv != "" {
+			cfg.CtrlHost = localAPIHost(cfg.CtrlHost)
+			cfg.InspectorHost = localAPIHost(cfg.InspectorHost)
+			break
+		}
+	}
+	if err := cfg.PrepareVisitors(); err != nil {
+		log.Fatal().Err(err).Msg("Invalid visitor configuration")
+	}
+	c := client.NewClient(*cfg)
+	if err := c.StartInspector(cfg.InspectorPort); err != nil {
+		log.Fatal().Err(err).Msg("Failed to start inspector")
+	}
+	if err := c.StartControlServer(cfg.CtrlHost, cfg.CtrlPort); err != nil {
+		log.Fatal().Err(err).Msg("Failed to start control server")
+	}
+	return c
+}
+
+func localAPIHost(host string) string {
+	if host != "" && host != "localhost" && host != localIPv4 {
+		log.Fatal().Msg("JSON and visitor modes require loopback Control and Inspector listeners")
+	}
+	return localIPv4
 }

@@ -79,6 +79,7 @@ func newTunnelBackend(t *testing.T, sessionID, subdomain, body string) *tunnelBa
 	tb := &tunnelBackend{
 		session: &ClientSession{
 			ID:        sessionID,
+			Tunnels:   []*TunnelInfo{{ID: "registered"}},
 			Subdomain: subdomain,
 			Mux:       serverMux,
 			CreatedAt: time.Now(),
@@ -300,6 +301,7 @@ func newCapturingTunnelBackend(t *testing.T, sessionID, subdomain, body string, 
 	tb := &tunnelBackend{
 		session: &ClientSession{
 			ID:        sessionID,
+			Tunnels:   []*TunnelInfo{{ID: "registered"}},
 			Subdomain: subdomain,
 			Mux:       serverMux,
 			CreatedAt: time.Now(),

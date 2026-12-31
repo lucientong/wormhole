@@ -62,6 +62,7 @@ message RegisterRequest {
 
   // Per-tunnel forwarding capabilities, including sessions without an auth RPC.
   repeated string capabilities = 6;
+  bytes visitor_digest = 7;
 }
 
 // RegisterResponse is sent by server after tunnel registration.
@@ -321,4 +322,5 @@ enum MessageType {
   MESSAGE_TYPE_P2P_OFFER_RESPONSE = 14;
   MESSAGE_TYPE_P2P_CANDIDATES = 15;
   MESSAGE_TYPE_P2P_RESULT = 16;
+  MESSAGE_TYPE_VISITOR_REGISTER = 17;
 }

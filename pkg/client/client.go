@@ -517,6 +517,8 @@ func (c *Client) forwardHTTPStream(ctx context.Context, stream streamConn, sreq 
 			return
 		}
 
+		httpReq.Header.Del("X-Wormhole-Visitor")
+
 		// handleStream already counted the first request on the stream; count
 		// every subsequent keep-alive request here.
 		if reqCount > 0 {
@@ -961,7 +963,7 @@ func (c *Client) StartInspector(port int) error {
 
 	server := &http.Server{
 		Addr:         addr,
-		Handler:      handler,
+		Handler:      localAPI(host, port, handler),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 0, // Disable for WebSocket long-lived connections.
 		IdleTimeout:  60 * time.Second,
@@ -978,7 +980,9 @@ func (c *Client) StartInspector(port int) error {
 		}
 	}()
 
-	fmt.Printf("  Inspector: http://%s\n", addr)
+	if c.config.OnReady == nil {
+		fmt.Printf("  Inspector: http://%s\n", addr)
+	}
 	return nil
 }
 
@@ -1055,7 +1059,7 @@ func (c *Client) resolveLocalTargetForHost(host string) TunnelDef {
 		host = h
 	}
 	for _, at := range c.relay.ListActiveTunnels() {
-		if at.Def.Hostname != "" && strings.EqualFold(at.Def.Hostname, host) ||
+		if strings.EqualFold(at.PublicURL, "http://"+host) || strings.EqualFold(at.PublicURL, "https://"+host) || at.Def.Hostname != "" && strings.EqualFold(at.Def.Hostname, host) ||
 			at.Def.Subdomain != "" && strings.HasPrefix(strings.ToLower(host), strings.ToLower(at.Def.Subdomain)+".") {
 			return at.Def
 		}

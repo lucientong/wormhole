@@ -93,6 +93,8 @@ type relayClient struct {
 	// reach us) — wired by Client to P2PSession.HandleNotification.
 	onNotification func(ctx context.Context, relay RelayChannel, resp *proto.P2POfferResponse, candidates []string)
 
+	strictRoutes       bool       // retain exact route selection across reconnects after visitor use
+	changeMu           sync.Mutex // serialize registration, reload and Control mutations
 	mu                 sync.Mutex
 	conn               net.Conn
 	mux                *tunnel.Mux
@@ -169,6 +171,9 @@ func (r *relayClient) Run(ctx context.Context) error {
 		}
 
 		if err := r.connect(ctx); err != nil {
+			if errors.Is(err, errVisitorRegistration) {
+				return err
+			}
 			log.Error().Err(err).Msg("Connection failed")
 
 			attempts++
@@ -201,6 +206,9 @@ func (r *relayClient) Run(ctx context.Context) error {
 			continue
 		}
 
+		if r.config.OnReady != nil {
+			r.config.OnReady(tunnelInfos(r.ListActiveTunnels()))
+		}
 		connectedAt := time.Now()
 		r.handleConnection(ctx)
 
@@ -265,6 +273,8 @@ func (r *relayClient) connect(ctx context.Context) error {
 		_ = conn.Close()
 	}
 
+	r.changeMu.Lock()
+	defer r.changeMu.Unlock()
 	// Install mux so auth/register RPCs can open streams, but keep
 	// connected=0 until auth and registration both succeed.
 	r.mu.Lock()
@@ -272,7 +282,7 @@ func (r *relayClient) connect(ctx context.Context) error {
 	r.mux = mux
 	r.serverCapabilities = nil
 	token := r.config.Token
-	hasMultiTunnels := len(r.config.Tunnels) > 0
+	hasMultiTunnels := len(r.config.Tunnels) > 0 || r.config.LocalPort == 0
 	r.mu.Unlock()
 
 	log.Info().Str("server", r.config.ServerAddr).Msg("Connected to server")
@@ -625,7 +635,9 @@ func (r *relayClient) registerTunnel(ctx context.Context) error {
 		Str("public_url", resp.PublicURL).
 		Msg("Tunnel registered")
 
-	r.printTunnelBanner(ctx, p, resp.PublicURL)
+	if r.config.OnReady == nil {
+		r.printTunnelBanner(ctx, p, resp.PublicURL)
+	}
 	return nil
 }
 
@@ -682,6 +694,9 @@ func (r *relayClient) registerAllTunnels(ctx context.Context) error {
 	for _, def := range defs {
 		at, err := r.registerOneTunnel(ctx, def)
 		if err != nil {
+			if def.VisitorEnv != "" {
+				return fmt.Errorf("%w: %w", errVisitorRegistration, err)
+			}
 			log.Error().Err(err).Str("tunnel", def.Name).Msg("Failed to register tunnel")
 			continue // Best effort: skip failed tunnels.
 		}
@@ -697,11 +712,13 @@ func (r *relayClient) registerAllTunnels(ctx context.Context) error {
 	count := len(r.activeTunnels)
 	r.activeTunnelsMu.RUnlock()
 
-	if count == 0 {
+	if count == 0 && len(defs) > 0 {
 		return fmt.Errorf("all tunnel registrations failed")
 	}
 
-	r.printMultiTunnelBanner(ctx)
+	if r.config.OnReady == nil {
+		r.printMultiTunnelBanner(ctx)
+	}
 	return nil
 }
 
@@ -714,7 +731,14 @@ func (r *relayClient) registerOneTunnel(ctx context.Context, def TunnelDef) (*Ac
 	p := parseProtocol(def.Protocol)
 	req := proto.NewRegisterRequest(uint32(def.LocalPort), p, def.Subdomain, def.Hostname, def.PathPrefix) // #nosec G115
 	req.RegisterRequest.Capabilities = []string{proto.HTTPStreaming, proto.VerifiedHTTPS}
-
+	if def.VisitorEnv != "" {
+		if err := r.protect(req, def); err != nil {
+			return nil, err
+		}
+		r.strictRoutes = true
+	} else if r.strictRoutes {
+		req.RegisterRequest.Capabilities = append(req.RegisterRequest.Capabilities, proto.ExplicitRoutes)
+	}
 	msg, err := r.doControlRPC(ctx, defaultControlRPCTimeout, req)
 	if err != nil {
 		return nil, err
@@ -817,7 +841,7 @@ func tunnelDefEqual(a, b TunnelDef) bool {
 		}
 		return strings.ToLower(p)
 	}
-	return a.Name == b.Name &&
+	return a.Name == b.Name && a.VisitorEnv == b.VisitorEnv &&
 		a.LocalPort == b.LocalPort &&
 		normHost(a.LocalHost) == normHost(b.LocalHost) &&
 		normProto(a.Protocol) == normProto(b.Protocol) &&
@@ -831,6 +855,12 @@ func tunnelDefEqual(a, b TunnelDef) bool {
 // modified tunnels are closed and re-registered. The updated definitions are
 // synced back to r.config.Tunnels so future reconnects preserve the reloaded set.
 func (r *relayClient) ReloadTunnels(ctx context.Context, newDefs []TunnelDef) {
+	r.changeMu.Lock()
+	defer r.changeMu.Unlock()
+	if err := r.checkReload(newDefs); err != nil {
+		log.Error().Err(err).Msg("Keeping previous tunnels")
+		return
+	}
 	r.mu.Lock()
 	mux := r.mux
 	// Persist the new desired tunnel set even while disconnected so the next
@@ -906,6 +936,11 @@ func (r *relayClient) ReloadTunnels(ctx context.Context, newDefs []TunnelDef) {
 // client and adds it to the active tunnel set (and r.config.Tunnels so
 // reconnects preserve dynamically created tunnels).
 func (r *relayClient) CreateTunnel(ctx context.Context, def TunnelDef) (*ActiveTunnel, error) {
+	r.changeMu.Lock()
+	defer r.changeMu.Unlock()
+	if conflictsWithVisitor(def, r.config.Tunnels) {
+		return nil, errors.New("cannot republish protected tunnel")
+	}
 	r.activeTunnelsMu.RLock()
 	_, exists := r.activeTunnels[def.Name]
 	r.activeTunnelsMu.RUnlock()
@@ -952,6 +987,8 @@ func (r *relayClient) CreateTunnel(ctx context.Context, def TunnelDef) (*ActiveT
 // DeleteTunnel closes and removes a single active tunnel by name (and removes
 // it from r.config.Tunnels so reconnects do not re-register it).
 func (r *relayClient) DeleteTunnel(ctx context.Context, name string) error {
+	r.changeMu.Lock()
+	defer r.changeMu.Unlock()
 	r.activeTunnelsMu.RLock()
 	at, exists := r.activeTunnels[name]
 	r.activeTunnelsMu.RUnlock()

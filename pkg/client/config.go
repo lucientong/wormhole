@@ -10,6 +10,9 @@ import (
 
 // TunnelDef describes a single tunnel in multi-tunnel mode (config file).
 type TunnelDef struct {
+	// VisitorEnv names a local environment variable, never the secret itself.
+	VisitorEnv string `json:"-"`
+
 	// Name is the unique identifier for this tunnel definition.
 	Name string
 
@@ -35,6 +38,9 @@ type TunnelDef struct {
 
 // Config holds the client configuration.
 type Config struct {
+	// OnReady replaces human-readable startup banners after each registration cycle.
+	OnReady func([]TunnelInfo) `json:"-"`
+
 	// ServerAddr is the server address to connect to.
 	ServerAddr string
 
